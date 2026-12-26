@@ -1,7 +1,7 @@
 # tests/test_feedback_store.py
 from __future__ import annotations
 
-dv_file_version = '261207.04'
+dv_file_version = '261223.01'
 """Тесты оценок ответов бота (app/core/feedback_store.py) и их интеграции в engine.
 
 Ключи таблицы turn_feedback — 18-значные uid (app/core/uid_gen.py):
@@ -593,3 +593,18 @@ def test_log_audit_indexes_turn_meta():
         "user_id": "123", "model": "test-model",
         "question_preview": "вопрос",
     }
+
+
+def test_log_audit_turn_meta_uses_model_display_name():
+    """Индекс меты хранит фактическую модель, как и колонка turns.model."""
+    engine = _make_engine()
+    engine.telemetry = MagicMock()
+    state = engine.sessions.get("123")
+    state.current_turn_uid = TURN_UID_1
+    state.last_model_used = "tool_calling_model"
+    state.current_model_display = "deepseek-chat"
+    engine._log_audit(
+        state, ChatMessage(user_id="123", chat_id="123", text="вопрос"),
+        "вопрос", "ответ",
+    )
+    assert engine._turn_meta_index[TURN_UID_1]["model"] == "deepseek-chat"

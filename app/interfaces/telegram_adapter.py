@@ -1,10 +1,20 @@
 # app/interfaces/telegram_adapter.py
-dv_file_version = '261207.09'
+dv_file_version = '261223.04'
 """Telegram-адаптер на aiogram 3
 
 Оценка ответов (кнопки 👍/👎 под итоговым анализом): callback'и rate_*/
 fb_comment_*, FSM-ввод комментария (FeedbackState), перерисовка клавиатуры
-после оценки; отчёт админу — /feedback (роутинг в engine)."""
+после оценки; отчёт админу — /feedback (роутинг в engine).
+
+Уведомление админов об одобрении заявки: после «✅ Одобрить» → выбор ролей →
+«Применить» (arole_done) все админы, кроме одобрившего, получают сообщение
+«кто кого одобрил и с какими ролями» (_notify_admins_of_approval, fail-soft).
+
+Ограничения данных (meta.restrictions): шаг выбора в мастере одобрения
+(arole_restrictions/arole_r*) и редактор в админ-панели (adm_res_*);
+поля, описания и допустимые значения — из локального конфига
+config/restrictions.yaml (restrictions_config), в коде не хардкодятся.
+"""
 
 import asyncio
 import base64
@@ -29,6 +39,8 @@ from aiogram.types import (
 )
 
 from app.core.engine import RepdixEngine
+from app.core.restrictions_config import load_restrictions
+from app.core.user_manager import command_allowed
 from app.interfaces.base import BaseChatInterface, ChatMessage, ChatResponse
 
 logger = logging.getLogger(__name__)
@@ -273,6 +285,10 @@ SHOW_ADMIN_ROLE = False
 # Максимальная длина описания роли в тексте сообщения
 ROLE_DESC_MAX_LEN = 200
 
+# Сколько значений ограничения показывать на одной странице экрана выбора
+# (4 ряда по 2). Значения с длинными названиями не ломают клавиатуру.
+RES_VALUES_PER_PAGE = 8
+
 
 # ----------------------------------------------------------------------
 # FSM-состояния
@@ -297,6 +313,7 @@ class AdminState(StatesGroup):
     browsing_users = State()
     viewing_user = State()
     editing_roles = State()
+    editing_restrictions = State()
 
 
 class MemoryState(StatesGroup):
@@ -422,7 +439,7 @@ class TelegramAdapter(BaseChatInterface):
             logger.error("Не удалось установить базовое меню команд: %s", e)
 
         # 2. Расширенный набор — только для env-админов
-        for admin_id in self._env_admin_ids():
+        for admin_id in await asyncio.to_thread(self._env_admin_ids):
             try:
                 await self.bot.set_my_commands(
                     admin_commands,
@@ -477,7 +494,7 @@ class TelegramAdapter(BaseChatInterface):
         self.dp.message.register(self.handle_stop, Command("stop"))
 
         # --- /users: только env-админы ---
-        env_admin_ids = self._env_admin_ids()
+        env_admin_ids = await asyncio.to_thread(self._env_admin_ids)
         self.dp.message.register(
             self.handle_users_command,
             Command("users"),
@@ -560,7 +577,13 @@ class TelegramAdapter(BaseChatInterface):
         """Обработка команды /start и незнакомых сообщений с проверкой доступа."""
         user_id = str(message.from_user.id)
 
-        if self.user_manager.is_admin(user_id) or self.user_manager.is_user_active(user_id):
+        is_admin = await asyncio.to_thread(self.user_manager.is_admin, user_id)
+        is_active = False
+        if not is_admin:
+            is_active = await asyncio.to_thread(
+                self.user_manager.is_user_active, user_id
+            )
+        if is_admin or is_active:
             tg_name = message.from_user.full_name
             tg_username = message.from_user.username or ""
             try:
@@ -568,19 +591,19 @@ class TelegramAdapter(BaseChatInterface):
             except Exception as e:
                 logger.warning("Не удалось обновить профиль %s: %s", user_id, e)
 
-        if self.user_manager.is_admin(user_id):
+        if is_admin:
             await message.answer("👑 Привет, Администратор! AI-аналитик готов к работе.")
             if state is not None:
                 await state.clear()
             return
 
-        if self.user_manager.is_user_active(user_id):
+        if is_active:
             await message.answer("👋 С возвращением! Вы можете задавать вопросы.")
             if state is not None:
                 await state.clear()
             return
 
-        if self.user_manager.get_user(user_id):
+        if await asyncio.to_thread(self.user_manager.get_user, user_id):
             await message.answer("⏳ Ваша заявка на рассмотрении у администратора.")
             if state is not None:
                 await state.clear()
@@ -759,6 +782,7 @@ class TelegramAdapter(BaseChatInterface):
         prefix: str = "arole_",
         done_label: str = "💾 Применить",
         cancel_label: str = "🚫 Отмена",
+        show_restrictions: bool = False,
     ) -> InlineKeyboardMarkup:
         """Строит клавиатуру с чек-боксами для выбора ролей."""
         rows: list[list[InlineKeyboardButton]] = []
@@ -803,6 +827,14 @@ class TelegramAdapter(BaseChatInterface):
             InlineKeyboardButton(text="❌ Снять на стр.", callback_data=f"{prefix}none"),
         ])
 
+        if show_restrictions:
+            rows.append([
+                InlineKeyboardButton(
+                    text="🔒 Ограничения данных",
+                    callback_data=f"{prefix}restrictions",
+                ),
+            ])
+
         rows.append([
             InlineKeyboardButton(text=done_label, callback_data=f"{prefix}done"),
             InlineKeyboardButton(text=cancel_label, callback_data=f"{prefix}cancel"),
@@ -823,6 +855,7 @@ class TelegramAdapter(BaseChatInterface):
         title: str = "🔔 <b>Одобрение заявки</b>",
         show_purpose: bool = True,
         show_status: bool = False,
+        footer: str = "",
     ) -> str:
         """Формирует текст экрана выбора ролей."""
         uid = html.escape(str(user_data.get("id", "—")))
@@ -867,7 +900,547 @@ class TelegramAdapter(BaseChatInterface):
                 lines.append(f"{check} <b>{name}</b>")
 
         lines.append(f"\n<b>Выбрано: {len(selected)}</b>")
+        if footer:
+            lines.append(footer)
         return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # UI ограничений данных (мастер одобрения + админ-панель /users)
+    #
+    # Поля, описания и допустимые значения — из локального конфига
+    # config/restrictions.yaml (restrictions_config.load_restrictions);
+    # в коде адаптера поля-ограничения не хардкодятся. Клавиатуры отдают
+    # ИНДЕКСЫ полей/значений: callback_data ограничен 64 байтами Telegram.
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _extract_restrictions(user_data: dict) -> dict[str, list[str]]:
+        """Извлечь чистые meta.restrictions пользователя из его карточки.
+
+        Args:
+            user_data: запись пользователя (dict из users.yaml).
+
+        Returns:
+            Dict {поле: [непустые значения]}; пустой dict — ограничений нет.
+        """
+        meta = user_data.get("meta")
+        if not isinstance(meta, dict):
+            return {}
+        raw = meta.get("restrictions")
+        if not isinstance(raw, dict):
+            return {}
+        result: dict[str, list[str]] = {}
+        for key, values in raw.items():
+            if not isinstance(values, list):
+                continue
+            cleaned = [str(v) for v in values if str(v).strip()]
+            if cleaned:
+                result[str(key)] = cleaned
+        return result
+
+    def _prepare_res_fields(
+        self, user_data: dict,
+    ) -> tuple[list[dict], dict[str, list[str]]]:
+        """Снимок полей-ограничений + начальные выбранные значения.
+
+        Снимок нужен для FSM: индексы в callback'ах не должны «съезжать»
+        при горячей подмене конфига посреди сессии. Поля, уже выданные
+        пользователю (meta.restrictions), но отсутствующие в текущем
+        конфиге, добавляются псевдозаписями — чтобы админ видел и мог
+        снять их, а не потерял при сохранении (fail-closed: сохранение
+        не должно расширять доступ молча). Для полей из конфига в
+        значения дописываются текущие значения пользователя, которых
+        нет в конфиге (по той же причине).
+
+        Args:
+            user_data: запись пользователя (dict из users.yaml).
+
+        Returns:
+            (fields, selected):
+              - fields: список {field, description, values} (JSON-безопасно);
+              - selected: {поле: [значения]} — копия текущих ограничений.
+        """
+        config = load_restrictions()
+        fields: list[dict] = [
+            {
+                "field": f.field,
+                "description": f.description,
+                "values": list(f.values),
+            }
+            for f in config.fields
+        ]
+
+        existing = self._extract_restrictions(user_data)
+
+        known = {str(f["field"]) for f in fields}
+        for name in existing:
+            if name not in known:
+                fields.append({
+                    "field": name,
+                    "description": f"{name} (нет в restrictions.yaml)",
+                    "values": list(existing[name]),
+                })
+
+        for f in fields:
+            have = set(f["values"])
+            for value in existing.get(str(f["field"]), []):
+                if value not in have:
+                    f["values"].append(value)
+                    have.add(value)
+
+        selected: dict[str, list[str]] = {
+            name: list(values) for name, values in existing.items()
+        }
+        return fields, selected
+
+    @staticmethod
+    def _res_desc_map() -> dict[str, str]:
+        """Сопоставление поле → описание из config/restrictions.yaml.
+
+        Returns:
+            Dict {имя поля: описание}; описание пустое — имя поля.
+            Поля не из конфига в карте отсутствуют (вызывающий сам
+            подставляет имя поля при форматировании).
+        """
+        return {
+            f.field: (f.description or f.field)
+            for f in load_restrictions().fields
+        }
+
+    @staticmethod
+    def _format_res_pairs(
+        restrictions: dict[str, list[str]],
+        desc_map: dict[str, str],
+        max_values: int | None = None,
+    ) -> str:
+        """Отформатировать ограничения как «описание: значение, значение».
+
+        Args:
+            restrictions: Dict {поле: [значения]}.
+            desc_map: поле → описание (нет в карте — используется имя поля).
+            max_values: кап числа значений на поле (None — без капа);
+                переполнение показывается как «…(+N)».
+
+        Returns:
+            Пары, соединённые «; »; пустые ограничения — пустая строка.
+            Все значения HTML-экранированы.
+        """
+        parts: list[str] = []
+        for field in sorted(restrictions):
+            values = restrictions[field] or []
+            if not values:
+                continue
+            description = desc_map.get(field) or field
+            if max_values is not None:
+                shown = ", ".join(str(v) for v in values[:max_values])
+                if len(values) > max_values:
+                    shown += f" …(+{len(values) - max_values})"
+            else:
+                shown = ", ".join(str(v) for v in values)
+            parts.append(f"{html.escape(description)}: {html.escape(shown)}")
+        return "; ".join(parts)
+
+    def _res_header(self, user_data: dict, approval: bool) -> str:
+        """Заголовок экрана ограничений для мастера одобрения / админки."""
+        name = str(
+            user_data.get("full_name")
+            or user_data.get("username")
+            or user_data.get("id")
+            or "—"
+        )
+        if approval:
+            return (
+                "🔒 <b>Ограничения данных</b> — одобрение заявки: "
+                f"{html.escape(name)}"
+            )
+        return f"🔒 <b>Ограничения данных</b> — {html.escape(name)}"
+
+    def _render_res_overview(
+        self,
+        fields: list[dict],
+        selected: dict[str, list[str]],
+        header: str = "",
+    ) -> str:
+        """Текст экрана-обзора полей-ограничений (HTML)."""
+        lines: list[str] = []
+        if header:
+            lines.append(header + "\n")
+
+        lines.append("<b>Поля-ограничения</b> (коснитесь поля, чтобы выбрать значения):")
+        if not fields:
+            lines.append("⚠️ В <code>config/restrictions.yaml</code> нет полей.")
+            return "\n".join(lines)
+
+        for i, field in enumerate(fields, 1):
+            name = str(field.get("field") or "")
+            description = str(field.get("description") or name or "—")
+            values = selected.get(name) or []
+            if values:
+                shown = ", ".join(html.escape(str(v)) for v in values[:5])
+                if len(values) > 5:
+                    shown += f" …(+{len(values) - 5})"
+                chosen = f"Выбрано: {len(values)} — {shown}"
+            else:
+                chosen = "Без ограничения (любые значения)"
+            lines.append(f"{i}. <b>{html.escape(description)}</b> (<code>{html.escape(name)}</code>)")
+            lines.append(f"   {chosen}")
+
+        lines.append("\nПустые ограничения = полный доступ к данным.")
+        return "\n".join(lines)
+
+    def _render_res_values(
+        self,
+        fields: list[dict],
+        selected: dict[str, list[str]],
+        field_idx: int,
+        page: int,
+        header: str = "",
+    ) -> str:
+        """Текст экрана выбора значений одного поля-ограничения (HTML)."""
+        if not (0 <= field_idx < len(fields)):
+            return "⚠️ Поле не найдено."
+
+        field = fields[field_idx]
+        name = str(field.get("field") or "")
+        description = str(field.get("description") or name or "—")
+        values = field.get("values") or []
+
+        lines: list[str] = []
+        if header:
+            lines.append(header + "\n")
+        lines.append(
+            f"<b>{html.escape(description)}</b> "
+            f"(<code>{html.escape(name)}</code>)"
+        )
+
+        if not values:
+            lines.append("⚠️ Для поля нет предустановленных значений.")
+            return "\n".join(lines)
+
+        total_pages = max(1, (len(values) + RES_VALUES_PER_PAGE - 1) // RES_VALUES_PER_PAGE)
+        page = max(0, min(page, total_pages - 1))
+        start = page * RES_VALUES_PER_PAGE
+        end = min(start + RES_VALUES_PER_PAGE, len(values))
+
+        chosen_values = set(selected.get(name) or [])
+        lines.append(f"Значения (стр. {page + 1}/{total_pages}):")
+        for vi in range(start, end):
+            value = str(values[vi])
+            check = "☑" if value in chosen_values else "☐"
+            lines.append(f"{check} {html.escape(value)}")
+
+        lines.append(f"\nВыбрано для поля: {len(chosen_values)}")
+        return "\n".join(lines)
+
+    def _build_res_overview_keyboard(
+        self,
+        fields: list[dict],
+        prefix: str,
+        done_label: str = "💾 Применить",
+        cancel_label: str | None = None,
+    ) -> InlineKeyboardMarkup:
+        """Клавиатура экрана-обзора: кнопки полей + сброс/применить/отмена.
+
+        Args:
+            fields: Снимок полей-ограничений (list of {field, description, values}).
+            prefix: Префикс callback'ов, завершён подчёркиванием
+                ("arole_r_" / "adm_res_").
+            done_label: Подпись кнопки «Применить»/«Сохранить»;
+                None — кнопку не добавлять.
+            cancel_label: Подпись кнопки «Отмена»; None — не добавлять.
+        """
+        rows: list[list[InlineKeyboardButton]] = []
+
+        for i, field in enumerate(fields):
+            description = str(field.get("description") or field.get("field") or "—")
+            if len(description) > 40:
+                description = description[:37] + "…"
+            rows.append([
+                InlineKeyboardButton(
+                    text=f"{i + 1}. {description}",
+                    callback_data=f"{prefix}open_{i}",
+                ),
+            ])
+
+        bottom: list[InlineKeyboardButton] = [
+            InlineKeyboardButton(text="🗑 Снять все", callback_data=f"{prefix}clear"),
+        ]
+        if done_label:
+            bottom.append(
+                InlineKeyboardButton(text=done_label, callback_data=f"{prefix}done"),
+            )
+        if cancel_label:
+            bottom.append(
+                InlineKeyboardButton(text=cancel_label, callback_data=f"{prefix}cancel"),
+            )
+        rows.append(bottom)
+
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _build_res_values_keyboard(
+        self,
+        fields: list[dict],
+        selected: dict[str, list[str]],
+        field_idx: int,
+        page: int,
+        total_pages: int,
+        prefix: str,
+    ) -> InlineKeyboardMarkup:
+        """Клавиатура выбора значений поля: чек-боксы + пагинация + назад.
+
+        Args:
+            fields: Снимок полей-ограничений (list of {field, description, values}).
+            selected: Текущий выбор {поле: [значения]}.
+            field_idx: Индекс редактируемого поля в fields.
+            page: Текущая страница значений (0-based).
+            total_pages: Всего страниц значений.
+            prefix: Префикс callback'ов, завершён подчёркиванием
+                ("arole_r_" / "adm_res_").
+        """
+        if not (0 <= field_idx < len(fields)):
+            return InlineKeyboardMarkup(inline_keyboard=[])
+
+        field = fields[field_idx]
+        name = str(field.get("field") or "")
+        values = field.get("values") or []
+        chosen_values = set(selected.get(name) or [])
+
+        rows: list[list[InlineKeyboardButton]] = []
+        start = page * RES_VALUES_PER_PAGE
+        end = min(start + RES_VALUES_PER_PAGE, len(values))
+
+        current_row: list[InlineKeyboardButton] = []
+        for vi in range(start, end):
+            value = str(values[vi])
+            check = "☑" if value in chosen_values else "☐"
+            label = value[:30] + "…" if len(value) > 31 else value
+            current_row.append(
+                InlineKeyboardButton(
+                    text=f"{check} {label}",
+                    callback_data=f"{prefix}v_{field_idx}_{vi}",
+                )
+            )
+            if len(current_row) == 2:
+                rows.append(current_row)
+                current_row = []
+        if current_row:
+            rows.append(current_row)
+
+        if values:
+            rows.append([
+                InlineKeyboardButton(
+                    text="✅ Все на стр.",
+                    callback_data=f"{prefix}all_{field_idx}",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Снять на стр.",
+                    callback_data=f"{prefix}none_{field_idx}",
+                ),
+            ])
+
+        if total_pages > 1:
+            nav: list[InlineKeyboardButton] = []
+            if page > 0:
+                nav.append(
+                    InlineKeyboardButton(
+                        text="◀", callback_data=f"{prefix}p_{field_idx}_{page - 1}",
+                    )
+                )
+            nav.append(
+                InlineKeyboardButton(
+                    text=f"{page + 1}/{total_pages}", callback_data=f"{prefix}noop",
+                )
+            )
+            if page < total_pages - 1:
+                nav.append(
+                    InlineKeyboardButton(
+                        text="▶", callback_data=f"{prefix}p_{field_idx}_{page + 1}",
+                    )
+                )
+            rows.append(nav)
+
+        rows.append([
+            InlineKeyboardButton(text="◀ Назад", callback_data=f"{prefix}ov"),
+        ])
+
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _res_footer(self, res_active: bool, res_selected: dict) -> str:
+        """Строка-итог ограничений для экрана ролей (пустая — шаг не пройден)."""
+        if not res_active:
+            return ""
+        cleaned = {
+            name: values
+            for name, values in (res_selected or {}).items()
+            if values
+        }
+        if not cleaned:
+            return "🔒 Ограничения данных: нет (полный доступ)"
+        desc_map = self._res_desc_map()
+        return "🔒 Ограничения данных: " + self._format_res_pairs(cleaned, desc_map)
+
+    async def _rerender_roles_screen(
+        self,
+        callback: types.CallbackQuery,
+        data: dict,
+    ) -> None:
+        """Перерисовать экран выбора ролей мастера одобрения (arole_*)."""
+        try:
+            roles: list[dict] = data.get("roles") or []
+            selected: set[int] = set(data.get("selected", {0}))
+            page: int = int(data.get("page", 0))
+            total_pages: int = int(data.get("total_pages", 1))
+            user_data: dict = data.get("user_data") or {}
+
+            footer = self._res_footer(
+                bool(data.get("res_active")),
+                data.get("res_selected") or {},
+            )
+            text = self._render_roles_message(
+                user_data, roles, selected, page, total_pages,
+                footer=footer,
+            )
+            kb = self._build_roles_keyboard(
+                roles, selected, page, total_pages,
+                prefix="arole_",
+                show_restrictions=bool(data.get("res_available")),
+            )
+            if callback.message:
+                try:
+                    await callback.message.edit_text(
+                        text, parse_mode="HTML", reply_markup=kb,
+                    )
+                except Exception as e:
+                    if "message is not modified" not in str(e).lower():
+                        logger.warning("Не удалось перерисовать экран ролей: %s", e)
+        except Exception as e:
+            logger.error("Ошибка перерисовки экрана ролей: %s", e)
+
+    # ------------------------------------------------------------------
+    # Уведомление админов об одобрении заявки
+    # ------------------------------------------------------------------
+    def _admin_recipients(self, exclude_user_id: str) -> list[str]:
+        """ID всех админов, кроме указанного.
+
+        Получатели: env-админы (ADMIN_USERS) и пользователи users.yaml
+        с ролью admin. Одобривший исключается — результат он уже видит
+        на карточке заявки.
+
+        Args:
+            exclude_user_id: ID админа, выполнившего действие.
+
+        Returns:
+            Отсортированный список ID получателей (строки).
+        """
+        recipients = {str(a) for a in self.user_manager.admins}
+        for u in self.user_manager.list_users(exclude_admins=False):
+            if "admin" in (u.get("roles") or []):
+                recipients.add(str(u.get("id")))
+        recipients.discard(str(exclude_user_id))
+        return sorted(recipients)
+
+    @staticmethod
+    def _approval_notice_text(
+        approver_label: str,
+        approver_id: str,
+        target: dict,
+        role_names: list[str],
+        restrictions: dict[str, list[str]] | None = None,
+    ) -> str:
+        """Текст уведомления админам об одобрении заявки (HTML).
+
+        Args:
+            approver_label: Отображаемое имя одобрившего админа
+                (@username или ФИО).
+            approver_id: ID одобрившего админа.
+            target: Данные одобренного пользователя
+                (id/full_name/username/department).
+            role_names: Роли, выданные при одобрении.
+            restrictions: Ограничения данных, выданные при одобрении
+                ({поле: [значения]}). None — строку не добавлять
+                (обратная совместимость); пустой dict — «нет (полный доступ)».
+
+        Returns:
+            Текст сообщения для parse_mode="HTML".
+        """
+        full_name = str(target.get("full_name") or "").strip()
+        username = str(target.get("username") or "").strip()
+        if full_name:
+            target_label = html.escape(full_name)
+        elif username:
+            target_label = "@" + html.escape(username)
+        else:
+            target_label = "—"
+
+        roles_html = ", ".join(
+            f"<code>{html.escape(r)}</code>" for r in role_names
+        ) or "—"
+
+        lines = [
+            "🔔 <b>Заявка одобрена</b>",
+            "",
+            f"Кто одобрил: {html.escape(approver_label)}"
+            f" (ID: <code>{html.escape(str(approver_id))}</code>)",
+            f"Кого одобрили: {target_label}"
+            f" (ID: <code>{html.escape(str(target.get('id', '—')))}</code>)",
+        ]
+        department = str(target.get("department") or "").strip()
+        if department:
+            lines.append(f"Отдел: {html.escape(department)}")
+        lines.append(f"Выданные роли: {roles_html}")
+        if restrictions is not None:
+            desc_map = TelegramAdapter._res_desc_map()
+            pairs = TelegramAdapter._format_res_pairs(
+                restrictions, desc_map, max_values=5,
+            )
+            lines.append(
+                "Ограничения данных: " + (pairs or "нет (полный доступ)")
+            )
+        return "\n".join(lines)
+
+    async def _notify_admins_of_approval(
+        self,
+        approver_id: str,
+        approver_label: str,
+        target_user_id: str,
+        role_names: list[str],
+        restrictions: dict[str, list[str]] | None = None,
+    ) -> None:
+        """Уведомляет всех админов, кроме одобрившего, об одобрении заявки.
+
+        Ошибка доставки каждому админу логируется отдельно и не влияет
+        ни на результат одобрения, ни на уведомления остальных.
+
+        Args:
+            approver_id: ID админа, одобрившего заявку.
+            approver_label: Отображаемое имя одобрившего админа.
+            target_user_id: ID одобренного пользователя.
+            role_names: Роли, выданные при одобрении.
+            restrictions: Ограничения данных, выданные при одобрении;
+                None — строку об ограничениях в уведомление не добавлять.
+        """
+        target = await asyncio.to_thread(
+            self.user_manager.get_user, target_user_id
+        ) or {
+            "id": target_user_id,
+        }
+        text = self._approval_notice_text(
+            approver_label, approver_id, target, role_names,
+            restrictions=restrictions,
+        )
+        for admin_id in await asyncio.to_thread(
+            self._admin_recipients, approver_id
+        ):
+            try:
+                await self.bot.send_message(
+                    chat_id=int(admin_id),
+                    text=text,
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                logger.warning(
+                    "Не удалось уведомить админа %s об одобрении %s: %s",
+                    admin_id, target_user_id, e,
+                )
 
     # ------------------------------------------------------------------
     # Модерация (approve / reject / reset) — доступна всем админам
@@ -888,11 +1461,13 @@ class TelegramAdapter(BaseChatInterface):
             await callback.answer("Некорректные данные кнопки.", show_alert=True)
             return
 
-        if not self.user_manager.is_admin(str(callback.from_user.id)):
+        if not await asyncio.to_thread(
+            self.user_manager.is_admin, str(callback.from_user.id)
+        ):
             await callback.answer("⛔ Только администраторы могут это делать.", show_alert=True)
             return
 
-        user_data = self.user_manager.get_user(user_id)
+        user_data = await asyncio.to_thread(self.user_manager.get_user, user_id)
 
         if action == "approve":
             if not user_data:
@@ -913,6 +1488,14 @@ class TelegramAdapter(BaseChatInterface):
             selected: set[int] = {0}
             total_pages = max(1, (len(roles) + ROLES_PER_PAGE - 1) // ROLES_PER_PAGE)
 
+            # Кнопка «Ограничения данных» видна, если в конфиге есть поля
+            # или у пользователя уже есть выданные ограничения (последние
+            # можно посмотреть/снять, даже если конфиг пуст/сломан).
+            res_available = (
+                not load_restrictions().is_empty
+                or bool(self._extract_restrictions(user_data))
+            )
+
             await state.set_state(ApprovalState.choosing_roles)
             await state.update_data(
                 target_user_id=user_id,
@@ -921,10 +1504,15 @@ class TelegramAdapter(BaseChatInterface):
                 page=0,
                 total_pages=total_pages,
                 user_data=user_data,
+                res_available=res_available,
             )
 
             text = self._render_roles_message(user_data, roles, selected, 0, total_pages)
-            kb = self._build_roles_keyboard(roles, selected, 0, total_pages, prefix="arole_")
+            kb = self._build_roles_keyboard(
+                roles, selected, 0, total_pages,
+                prefix="arole_",
+                show_restrictions=res_available,
+            )
 
             if callback.message:
                 try:
@@ -991,7 +1579,9 @@ class TelegramAdapter(BaseChatInterface):
     # ------------------------------------------------------------------
     async def handle_role_choice(self, callback: types.CallbackQuery, state: FSMContext) -> None:
         """Обработка кликов по чек-боксам / страницам / кнопкам применения."""
-        if not self.user_manager.is_admin(str(callback.from_user.id)):
+        if not await asyncio.to_thread(
+            self.user_manager.is_admin, str(callback.from_user.id)
+        ):
             await callback.answer("⛔ Только администраторы.", show_alert=True)
             return
 
@@ -1053,6 +1643,43 @@ class TelegramAdapter(BaseChatInterface):
             await state.update_data(selected=selected)
             await callback.answer(f"Выбрано: {len(selected)}")
 
+        elif cbd == "arole_restrictions":
+            # Шаг ограничений данных: экран-обзор полей из конфига.
+            fields, res_selected = self._prepare_res_fields(user_data)
+            if not fields:
+                await callback.answer(
+                    "В config/restrictions.yaml нет полей-ограничений.",
+                    show_alert=True,
+                )
+                return
+            await state.update_data(
+                res_active=True,
+                res_fields=fields,
+                res_selected=res_selected,
+                res_field=-1,
+                res_page=0,
+            )
+            header = self._res_header(user_data, approval=True)
+            text = self._render_res_overview(fields, res_selected, header=header)
+            kb = self._build_res_overview_keyboard(
+                fields, "arole_r_", done_label="💾 Применить",
+            )
+            if callback.message:
+                try:
+                    await callback.message.edit_text(
+                        text, parse_mode="HTML", reply_markup=kb,
+                    )
+                except Exception as e:
+                    if "message is not modified" not in str(e).lower():
+                        logger.warning("Не удалось открыть экран ограничений: %s", e)
+            await callback.answer()
+            return
+
+        elif cbd.startswith("arole_r_"):
+            # Вложенные callback'и экрана ограничений мастера одобрения.
+            await self._handle_res_choice(callback, state, prefix="arole_r_")
+            return
+
         elif cbd == "arole_noop":
             await callback.answer()
             return
@@ -1085,8 +1712,24 @@ class TelegramAdapter(BaseChatInterface):
 
             role_names = [roles[i]["name"] for i in sorted(selected)]
 
+            # Ограничения данных передаём в approve_user только если шаг
+            # ограничений был пройден: иначе meta.restrictions не трогаем
+            # (и не ломаем совместимость с простыми user_manager-заглушками).
+            res_active = bool(data.get("res_active"))
+            restrictions: dict[str, list[str]] | None = None
+            approve_kwargs: dict = {}
+            if res_active:
+                restrictions = {
+                    name: list(values)
+                    for name, values in (data.get("res_selected") or {}).items()
+                    if values
+                }
+                approve_kwargs["restrictions"] = restrictions
+
             try:
-                ok = await self.user_manager.approve_user(target_user_id, roles=role_names)
+                ok = await self.user_manager.approve_user(
+                    target_user_id, roles=role_names, **approve_kwargs,
+                )
             except Exception as e:
                 logger.exception("Ошибка approve_user для %s", target_user_id)
                 await callback.answer(f"Ошибка: {e}", show_alert=True)
@@ -1105,12 +1748,24 @@ class TelegramAdapter(BaseChatInterface):
             roles_html = ", ".join(f"<code>{html.escape(r)}</code>" for r in role_names)
             admin_name = html.escape(callback.from_user.username or "")
 
+            res_line = ""
+            if res_active:
+                desc_map = self._res_desc_map()
+                pairs = self._format_res_pairs(
+                    restrictions or {}, desc_map, max_values=5,
+                )
+                res_line = (
+                    "\n🔒 Ограничения данных: "
+                    + (pairs or "нет (полный доступ)")
+                )
+
             if callback.message and callback.message.text:
                 try:
                     await callback.message.edit_text(
                         callback.message.text
                         + f"\n\n✅ <b>ОДОБРЕНО</b> с ролями: {roles_html}\n"
-                        + f"(админ: @{admin_name})",
+                        + f"(админ: @{admin_name})"
+                        + res_line,
                         parse_mode="HTML",
                         reply_markup=None,
                     )
@@ -1129,6 +1784,23 @@ class TelegramAdapter(BaseChatInterface):
             except Exception as e:
                 logger.warning("Не удалось уведомить пользователя %s: %s", target_user_id, e)
 
+            # Остальным админам — кто кого одобрил и с какими ролями
+            # (одобривший уже видит результат на карточке заявки).
+            await self._notify_admins_of_approval(
+                approver_id=str(callback.from_user.id),
+                approver_label=(
+                    "@" + callback.from_user.username
+                    if callback.from_user.username
+                    else (
+                        callback.from_user.full_name
+                        or str(callback.from_user.id)
+                    )
+                ),
+                target_user_id=target_user_id,
+                role_names=role_names,
+                restrictions=restrictions,
+            )
+
             await callback.answer("Одобрено.")
             return
 
@@ -1136,17 +1808,10 @@ class TelegramAdapter(BaseChatInterface):
             await callback.answer()
             return
 
-        try:
-            text = self._render_roles_message(user_data, roles, selected, page, total_pages)
-            kb = self._build_roles_keyboard(roles, selected, page, total_pages, prefix="arole_")
-            if callback.message:
-                try:
-                    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
-                except Exception as e:
-                    if "message is not modified" not in str(e).lower():
-                        logger.warning("Не удалось перерисовать экран ролей: %s", e)
-        except Exception as e:
-            logger.error("Ошибка перерисовки экрана ролей: %s", e)
+        # Перерисовка экрана ролей: состояние перечитываем заново —
+        # ветки выше обновляли его через state.update_data.
+        data = await state.get_data()
+        await self._rerender_roles_screen(callback, data)
 
     # ------------------------------------------------------------------
     # Fallback для устаревших arole_*
@@ -1170,14 +1835,20 @@ class TelegramAdapter(BaseChatInterface):
     async def handle_users_command(self, message: types.Message, state: FSMContext) -> None:
         """Обработка /users [id|@username]. Только env-админы."""
         user_id = str(message.from_user.id)
-        if not self.user_manager.is_env_admin(user_id):
+        # Карта COMMAND_ACCESS (env-admin для /users) — тот же источник
+        # истины, что и у фильтра /help в engine.
+        if not await asyncio.to_thread(
+            command_allowed, self.user_manager, user_id, "/users"
+        ):
             await self.handle_users_forbidden(message)
             return
 
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) > 1:
             query = parts[1].strip()
-            user_data = self.user_manager.find_user(query)
+            user_data = await asyncio.to_thread(
+                self.user_manager.find_user, query
+            )
             if not user_data:
                 await message.answer(f"Пользователь '{html.escape(query)}' не найден.")
                 return
@@ -1198,7 +1869,9 @@ class TelegramAdapter(BaseChatInterface):
         callback: types.CallbackQuery | None = None,
     ) -> None:
         """Показать/обновить пагинированный список пользователей (админ-панель)."""
-        users, total = self.user_manager.list_users_paginated(page, USERS_PER_PAGE)
+        users, total = await asyncio.to_thread(
+            self.user_manager.list_users_paginated, page, USERS_PER_PAGE
+        )
         total_pages = max(1, (total + USERS_PER_PAGE - 1) // USERS_PER_PAGE)
 
         await state.set_state(AdminState.browsing_users)
@@ -1297,7 +1970,7 @@ class TelegramAdapter(BaseChatInterface):
         await state.update_data(target_user_id=uid)
 
         text = self._render_user_card(user_data)
-        kb = self._build_user_card_keyboard(user_data)
+        kb = await asyncio.to_thread(self._build_user_card_keyboard, user_data)
 
         if edit and callback and callback.message:
             try:
@@ -1323,13 +1996,21 @@ class TelegramAdapter(BaseChatInterface):
         roles = u.get("roles") or []
         roles_str = ", ".join(html.escape(str(r)) for r in roles) if roles else "—"
 
+        restrictions = self._extract_restrictions(u)
+        if restrictions:
+            desc_map = self._res_desc_map()
+            res_str = self._format_res_pairs(restrictions, desc_map, max_values=5)
+        else:
+            res_str = "нет (полный доступ)"
+
         return (
             f"👤 <b>{full_name}</b>{tg_part}{uname_part}\n\n"
             f"ID: <code>{uid}</code>\n"
             f"Отдел: {department}\n"
             f"Цель: {purpose}\n"
             f"Статус: {status}\n"
-            f"Роли: {roles_str}"
+            f"Роли: {roles_str}\n"
+            f"🔒 Ограничения: {res_str}"
         )
 
     def _build_user_card_keyboard(self, u: dict) -> InlineKeyboardMarkup:
@@ -1346,9 +2027,24 @@ class TelegramAdapter(BaseChatInterface):
                 InlineKeyboardButton(text="🎭 Изменить роли", callback_data=f"adm_user_roles_{uid}"),
                 InlineKeyboardButton(text=block_label, callback_data=f"adm_user_block_{uid}"),
             ])
-            rows.append([
+            # Кнопка ограничений: конфиг есть ЛИБО у пользователя уже есть
+            # выданные ограничения (их можно посмотреть/снять при пустом
+            # или битом конфиге — доступ при этом продолжает действовать).
+            second_row: list[InlineKeyboardButton] = []
+            if (
+                self._extract_restrictions(u)
+                or not load_restrictions().is_empty
+            ):
+                second_row.append(
+                    InlineKeyboardButton(
+                        text="🔒 Ограничения данных",
+                        callback_data=f"adm_user_res_{uid}",
+                    )
+                )
+            second_row.append(
                 InlineKeyboardButton(text="🗑 Удалить", callback_data=f"adm_user_del_{uid}"),
-            ])
+            )
+            rows.append(second_row)
         else:
             rows.append([
                 InlineKeyboardButton(text="ℹ️ env-админ (не редактируется)", callback_data="adm_noop"),
@@ -1426,7 +2122,9 @@ class TelegramAdapter(BaseChatInterface):
 
         # ВАЖНО: только env-админы, а не все is_admin (защита от того, что
         # кто-то отредактирует users.yaml и добавит себе role: admin).
-        if not self.user_manager.is_env_admin(str(callback.from_user.id)):
+        if not await asyncio.to_thread(
+            self.user_manager.is_env_admin, str(callback.from_user.id)
+        ):
             await callback.answer(
                 "⛔ Админ-панель доступна только администраторам из .env.",
                 show_alert=True,
@@ -1451,7 +2149,7 @@ class TelegramAdapter(BaseChatInterface):
         # --- Открыть карточку ---
         if cbd.startswith("adm_user_open_"):
             uid = cbd[len("adm_user_open_"):]
-            user_data = self.user_manager.get_user(uid)
+            user_data = await asyncio.to_thread(self.user_manager.get_user, uid)
             if not user_data:
                 await callback.answer("Пользователь не найден.", show_alert=True)
                 return
@@ -1462,25 +2160,47 @@ class TelegramAdapter(BaseChatInterface):
         # --- Изменить роли ---
         if cbd.startswith("adm_user_roles_"):
             uid = cbd[len("adm_user_roles_"):]
-            user_data = self.user_manager.get_user(uid)
+            user_data = await asyncio.to_thread(self.user_manager.get_user, uid)
             if not user_data:
                 await callback.answer("Пользователь не найден.", show_alert=True)
                 return
-            if self.user_manager.is_env_admin(uid):
+            if await asyncio.to_thread(self.user_manager.is_env_admin, uid):
                 await callback.answer("env-админ: роли не редактируются.", show_alert=True)
                 return
             await self._open_role_editor(state, user_data, edit=True, callback=callback)
             await callback.answer()
             return
 
-        # --- Заблокировать / Разблокировать ---
-        if cbd.startswith("adm_user_block_"):
-            uid = cbd[len("adm_user_block_"):]
-            user_data = self.user_manager.get_user(uid)
+        # --- Ограничения данных: открыть редактор ---
+        if cbd.startswith("adm_user_res_"):
+            uid = cbd[len("adm_user_res_"):]
+            user_data = await asyncio.to_thread(self.user_manager.get_user, uid)
             if not user_data:
                 await callback.answer("Пользователь не найден.", show_alert=True)
                 return
-            if self.user_manager.is_env_admin(uid):
+            if await asyncio.to_thread(self.user_manager.is_env_admin, uid):
+                await callback.answer(
+                    "env-админ: ограничения не редактируются.",
+                    show_alert=True,
+                )
+                return
+            await self._open_res_editor(state, user_data, callback)
+            await callback.answer()
+            return
+
+        # --- Редактор ограничений: вложенные callback'и ---
+        if cbd.startswith("adm_res_"):
+            await self._handle_res_choice(callback, state, prefix="adm_res_")
+            return
+
+        # --- Заблокировать / Разблокировать ---
+        if cbd.startswith("adm_user_block_"):
+            uid = cbd[len("adm_user_block_"):]
+            user_data = await asyncio.to_thread(self.user_manager.get_user, uid)
+            if not user_data:
+                await callback.answer("Пользователь не найден.", show_alert=True)
+                return
+            if await asyncio.to_thread(self.user_manager.is_env_admin, uid):
                 await callback.answer("env-админ: блокировка запрещена.", show_alert=True)
                 return
 
@@ -1503,20 +2223,32 @@ class TelegramAdapter(BaseChatInterface):
             except Exception as e:
                 logger.debug("Не удалось уведомить пользователя %s: %s", uid, e)
 
-            fresh = self.user_manager.get_user(uid)
+            fresh = await asyncio.to_thread(self.user_manager.get_user, uid)
             if fresh:
                 await self._open_user_card(state, fresh, edit=True, callback=callback)
             await callback.answer("Готово.")
             return
 
+        # --- Удалить: подтверждено (ПРОВЕРЯЕТСЯ ДО общего префикса
+        # "adm_user_del_", под который confirm тоже попадает) ---
+        if cbd.startswith("adm_user_del_confirm_"):
+            uid = cbd[len("adm_user_del_confirm_"):]
+            ok = await self.user_manager.delete_user(uid)
+            if not ok:
+                await callback.answer("Не удалось удалить.", show_alert=True)
+                return
+            await self._show_users_list(state, page=0, edit=True, callback=callback)
+            await callback.answer("Удалён.")
+            return
+
         # --- Удалить: подтверждение ---
         if cbd.startswith("adm_user_del_"):
             uid = cbd[len("adm_user_del_"):]
-            user_data = self.user_manager.get_user(uid)
+            user_data = await asyncio.to_thread(self.user_manager.get_user, uid)
             if not user_data:
                 await callback.answer("Пользователь не найден.", show_alert=True)
                 return
-            if self.user_manager.is_env_admin(uid):
+            if await asyncio.to_thread(self.user_manager.is_env_admin, uid):
                 await callback.answer("env-админ: удаление запрещено.", show_alert=True)
                 return
 
@@ -1543,17 +2275,6 @@ class TelegramAdapter(BaseChatInterface):
             await callback.answer()
             return
 
-        # --- Удалить: подтверждено ---
-        if cbd.startswith("adm_user_del_confirm_"):
-            uid = cbd[len("adm_user_del_confirm_"):]
-            ok = await self.user_manager.delete_user(uid)
-            if not ok:
-                await callback.answer("Не удалось удалить.", show_alert=True)
-                return
-            await self._show_users_list(state, page=0, edit=True, callback=callback)
-            await callback.answer("Удалён.")
-            return
-
         # --- Редактор ролей: toggle / page / all / none / cancel / done ---
         if cbd.startswith("adm_role_"):
             await self._handle_admin_role_choice(callback, state)
@@ -1564,7 +2285,9 @@ class TelegramAdapter(BaseChatInterface):
     async def _handle_admin_role_choice(self, callback: types.CallbackQuery, state: FSMContext) -> None:
         """Обработка adm_role_* — аналог handle_role_choice, но для админки."""
         # Дополнительная защита (handle_admin_callback уже проверил)
-        if not self.user_manager.is_env_admin(str(callback.from_user.id)):
+        if not await asyncio.to_thread(
+            self.user_manager.is_env_admin, str(callback.from_user.id)
+        ):
             await callback.answer("⛔ Только env-админы.", show_alert=True)
             return
 
@@ -1632,7 +2355,9 @@ class TelegramAdapter(BaseChatInterface):
 
         elif cbd == "adm_role_cancel":
             if target_user_id:
-                fresh = self.user_manager.get_user(target_user_id)
+                fresh = await asyncio.to_thread(
+                    self.user_manager.get_user, target_user_id
+                )
                 if fresh:
                     await self._open_user_card(state, fresh, edit=True, callback=callback)
                     await callback.answer("Отменено.")
@@ -1662,7 +2387,9 @@ class TelegramAdapter(BaseChatInterface):
             except Exception as e:
                 logger.debug("Не удалось уведомить пользователя %s: %s", target_user_id, e)
 
-            fresh = self.user_manager.get_user(target_user_id)
+            fresh = await asyncio.to_thread(
+                self.user_manager.get_user, target_user_id
+            )
             if fresh:
                 await self._open_user_card(state, fresh, edit=True, callback=callback)
             await callback.answer("Роли сохранены.")
@@ -1693,6 +2420,317 @@ class TelegramAdapter(BaseChatInterface):
                         logger.warning("Не удалось перерисовать редактор ролей: %s", e)
         except Exception as e:
             logger.error("Ошибка перерисовки редактора ролей: %s", e)
+
+    # ------------------------------------------------------------------
+    # Редактор ограничений данных (админ-панель /users) + вложенные
+    # экраны мастера одобрения (arole_r_*) — общий обработчик _handle_res_choice
+    # ------------------------------------------------------------------
+    async def _open_res_editor(
+        self,
+        state: FSMContext,
+        user_data: dict,
+        callback: types.CallbackQuery,
+    ) -> None:
+        """Открыть редактор ограничений данных пользователя."""
+        uid = str(user_data.get("id", ""))
+        fields, selected = self._prepare_res_fields(user_data)
+        if not fields:
+            await callback.answer(
+                "В config/restrictions.yaml нет полей-ограничений.",
+                show_alert=True,
+            )
+            return
+
+        await state.set_state(AdminState.editing_restrictions)
+        await state.update_data(
+            target_user_id=uid,
+            res_fields=fields,
+            res_selected=selected,
+            res_field=-1,
+            res_page=0,
+            user_data=user_data,
+        )
+
+        header = self._res_header(user_data, approval=False)
+        text = self._render_res_overview(fields, selected, header=header)
+        kb = self._build_res_overview_keyboard(
+            fields, "adm_res_",
+            done_label="💾 Сохранить",
+            cancel_label="🚫 Отмена",
+        )
+
+        if callback.message:
+            try:
+                await callback.message.edit_text(
+                    text, parse_mode="HTML", reply_markup=kb,
+                )
+            except Exception as e:
+                if "message is not modified" not in str(e).lower():
+                    logger.warning("edit_text (res editor): %s", e)
+
+    async def _handle_res_choice(
+        self,
+        callback: types.CallbackQuery,
+        state: FSMContext,
+        prefix: str,
+    ) -> None:
+        """Обработка callback'ов экранов ограничений (arole_r_* / adm_res_*).
+
+        Экраны общие для мастера одобрения и админ-панели: обзор полей
+        (res_field=-1) и выбор значений поля (res_field>=0). Префикс
+        определяет набор callback'ов и поведение кнопок «Применить»/
+        «Сохранить»/«Отмена».
+
+        Args:
+            callback: CallbackQuery пользователя.
+            state: FSM-контекст с res_fields/res_selected/res_field/res_page.
+            prefix: Префикс callback'ов экрана ограничений
+                ("arole_r_" или "adm_res_"; завершён подчёркиванием).
+        """
+        data = await state.get_data()
+        if not data or "res_fields" not in data or "target_user_id" not in data:
+            await callback.answer(
+                "Сессия редактирования ограничений истекла. "
+                "Откройте заявку/пользователя заново.",
+                show_alert=True,
+            )
+            await state.clear()
+            return
+
+        fields: list[dict] = data.get("res_fields") or []
+        selected: dict[str, list[str]] = {
+            str(name): [str(v) for v in (values or [])]
+            for name, values in (data.get("res_selected") or {}).items()
+        }
+        field_idx: int = int(data.get("res_field", -1))
+        page: int = int(data.get("res_page", 0))
+        user_data: dict = data.get("user_data") or {}
+        target_user_id: str | None = data.get("target_user_id")
+        approval = prefix == "arole_r_"
+        header = self._res_header(user_data, approval=approval)
+
+        cbd = callback.data or ""
+
+        if cbd.startswith(prefix + "open_"):
+            try:
+                fi = int(cbd[len(prefix + "open_"):])
+            except ValueError:
+                await callback.answer("Некорректное поле.", show_alert=True)
+                return
+            if not (0 <= fi < len(fields)):
+                await callback.answer("Поле не найдено.", show_alert=True)
+                return
+            field_idx, page = fi, 0
+            await state.update_data(res_field=fi, res_page=0)
+
+        elif cbd.startswith(prefix + "v_"):
+            try:
+                fi, vi = (int(x) for x in cbd[len(prefix + "v_"):].split("_"))
+            except ValueError:
+                await callback.answer("Некорректные данные.", show_alert=True)
+                return
+            if not (0 <= fi < len(fields)):
+                await callback.answer("Поле не найдено.", show_alert=True)
+                return
+            name = str(fields[fi].get("field") or "")
+            values = fields[fi].get("values") or []
+            if 0 <= vi < len(values):
+                current = list(selected.get(name) or [])
+                value = str(values[vi])
+                if value in current:
+                    current.remove(value)
+                else:
+                    current.append(value)
+                selected[name] = current
+                await state.update_data(res_selected=selected)
+            field_idx, page = fi, int(data.get("res_page", 0))
+
+        elif cbd.startswith(prefix + "p_"):
+            try:
+                fi, pg = (int(x) for x in cbd[len(prefix + "p_"):].split("_"))
+            except ValueError:
+                await callback.answer("Некорректная страница.", show_alert=True)
+                return
+            if not (0 <= fi < len(fields)):
+                await callback.answer("Поле не найдено.", show_alert=True)
+                return
+            values = fields[fi].get("values") or []
+            total_pages = max(
+                1, (len(values) + RES_VALUES_PER_PAGE - 1) // RES_VALUES_PER_PAGE
+            )
+            field_idx, page = fi, max(0, min(pg, total_pages - 1))
+            await state.update_data(res_field=fi, res_page=page)
+
+        elif cbd.startswith(prefix + "all_") or cbd.startswith(prefix + "none_"):
+            add = cbd.startswith(prefix + "all_")
+            marker = prefix + ("all_" if add else "none_")
+            try:
+                fi = int(cbd[len(marker):])
+            except ValueError:
+                await callback.answer("Некорректное поле.", show_alert=True)
+                return
+            if not (0 <= fi < len(fields)):
+                await callback.answer("Поле не найдено.", show_alert=True)
+                return
+            values = [str(v) for v in (fields[fi].get("values") or [])]
+            total_pages = max(
+                1, (len(values) + RES_VALUES_PER_PAGE - 1) // RES_VALUES_PER_PAGE
+            )
+            pg = max(0, min(int(data.get("res_page", 0)), total_pages - 1))
+            start = pg * RES_VALUES_PER_PAGE
+            end = min(start + RES_VALUES_PER_PAGE, len(values))
+            name = str(fields[fi].get("field") or "")
+            page_set = set(values[start:end])
+            current = [v for v in (selected.get(name) or []) if v not in page_set]
+            if add:
+                current.extend(v for v in values[start:end] if v not in current)
+            selected[name] = current
+            await state.update_data(res_selected=selected)
+            field_idx, page = fi, pg
+
+        elif cbd == prefix + "ov":
+            field_idx, page = -1, 0
+            await state.update_data(res_field=-1, res_page=0)
+
+        elif cbd == prefix + "clear":
+            selected = {}
+            field_idx, page = -1, 0
+            await state.update_data(res_selected={}, res_field=-1, res_page=0)
+
+        elif cbd == prefix + "done":
+            await self._finish_res_edit(
+                callback, state, data, prefix, selected, target_user_id,
+            )
+            return
+
+        elif cbd == prefix + "cancel":
+            if approval:
+                # В мастере одобрения отдельной отмены у экрана ограничений
+                # нет: «Отмена» (если пришла) равна «Применить» — возврат
+                # к экрану ролей, выбранные значения сохранены в состоянии.
+                await self._finish_res_edit(
+                    callback, state, data, prefix, selected, target_user_id,
+                )
+                return
+            if target_user_id:
+                fresh = await asyncio.to_thread(
+                    self.user_manager.get_user, target_user_id
+                )
+                if fresh:
+                    await self._open_user_card(
+                        state, fresh, edit=True, callback=callback,
+                    )
+                    await callback.answer("Отменено.")
+                    return
+            await state.clear()
+            await callback.answer("Отменено.")
+            return
+
+        else:
+            await callback.answer()
+            return
+
+        # Перерисовка экрана ограничений (обзор или значения поля).
+        try:
+            if field_idx >= 0:
+                values = fields[field_idx].get("values") or []
+                total_pages = max(
+                    1,
+                    (len(values) + RES_VALUES_PER_PAGE - 1) // RES_VALUES_PER_PAGE,
+                )
+                page = max(0, min(page, total_pages - 1))
+                text = self._render_res_values(
+                    fields, selected, field_idx, page, header=header,
+                )
+                kb = self._build_res_values_keyboard(
+                    fields, selected, field_idx, page, total_pages, prefix,
+                )
+            else:
+                text = self._render_res_overview(
+                    fields, selected, header=header,
+                )
+                if approval:
+                    kb = self._build_res_overview_keyboard(
+                        fields, prefix, done_label="💾 Применить",
+                    )
+                else:
+                    kb = self._build_res_overview_keyboard(
+                        fields, prefix,
+                        done_label="💾 Сохранить",
+                        cancel_label="🚫 Отмена",
+                    )
+            if callback.message:
+                try:
+                    await callback.message.edit_text(
+                        text, parse_mode="HTML", reply_markup=kb,
+                    )
+                except Exception as e:
+                    if "message is not modified" not in str(e).lower():
+                        logger.warning("Не удалось перерисовать экран ограничений: %s", e)
+        except Exception as e:
+            logger.error("Ошибка перерисовки экрана ограничений: %s", e)
+
+    async def _finish_res_edit(
+        self,
+        callback: types.CallbackQuery,
+        state: FSMContext,
+        data: dict,
+        prefix: str,
+        selected: dict[str, list[str]],
+        target_user_id: str | None,
+    ) -> None:
+        """Завершение экрана ограничений: «Применить»/«Сохранить»/отмена.
+
+        Мастер одобрения (prefix="arole_r_"): возврат к экрану ролей —
+        ограничения уже лежат в состоянии и уйдут в approve_user при
+        «Применить». Админ-панель (prefix="adm_res_"): сохранение
+        meta.restrictions и возврат к карточке пользователя.
+
+        Args:
+            callback: CallbackQuery пользователя.
+            state: FSM-контекст.
+            data: Свежие данные состояния (снимок в начале _handle_res_choice).
+            prefix: Префикс callback'ов экрана.
+            selected: Текущий выбор ограничений {поле: [значения]}.
+            target_user_id: ID редактируемого/одобряемого пользователя.
+        """
+        if prefix == "arole_r_":
+            await state.update_data(res_field=-1, res_page=0)
+            await self._rerender_roles_screen(callback, data)
+            await callback.answer("Ограничения сохранены.")
+            return
+
+        if not target_user_id:
+            await callback.answer("Ошибка: target_user_id не найден.", show_alert=True)
+            await state.clear()
+            return
+
+        restrictions = {
+            name: list(values)
+            for name, values in selected.items()
+            if values
+        }
+        ok = await self.user_manager.set_user_restrictions(
+            target_user_id, restrictions,
+        )
+        if not ok:
+            await callback.answer("Не удалось сохранить ограничения.", show_alert=True)
+            return
+
+        try:
+            await self.bot.send_message(
+                chat_id=int(target_user_id),
+                text="🔒 Ваши ограничения доступа к данным обновлены.",
+            )
+        except Exception as e:
+            logger.debug("Не удалось уведомить пользователя %s: %s", target_user_id, e)
+
+        fresh = await asyncio.to_thread(
+            self.user_manager.get_user, target_user_id
+        )
+        if fresh:
+            await self._open_user_card(state, fresh, edit=True, callback=callback)
+        await callback.answer("Ограничения сохранены.")
 
     # ------------------------------------------------------------------
     # Удаление (reset из модерации)
@@ -2028,7 +3066,13 @@ class TelegramAdapter(BaseChatInterface):
         user_id = str(message.from_user.id)
         caption = (message.caption or "").strip()
 
-        if not self.user_manager.is_admin(user_id) and not self.user_manager.is_user_active(user_id):
+        is_admin = await asyncio.to_thread(self.user_manager.is_admin, user_id)
+        is_active = False
+        if not is_admin:
+            is_active = await asyncio.to_thread(
+                self.user_manager.is_user_active, user_id
+            )
+        if not is_admin and not is_active:
             await self.handle_start_or_unknown(message, state)
             return
 
@@ -2145,7 +3189,13 @@ class TelegramAdapter(BaseChatInterface):
         is_service = command_word in SERVICE_COMMANDS
 
         if not is_service:
-            if not self.user_manager.is_admin(user_id) and not self.user_manager.is_user_active(user_id):
+            is_admin = await asyncio.to_thread(self.user_manager.is_admin, user_id)
+            is_active = False
+            if not is_admin:
+                is_active = await asyncio.to_thread(
+                    self.user_manager.is_user_active, user_id
+                )
+            if not is_admin and not is_active:
                 await self.handle_start_or_unknown(message, state)
                 return
 

@@ -27,7 +27,7 @@ def _db_conf(**overrides) -> dict:
         "port": 3306,
         "user": "repdix_ro",
         "password": "secret",
-        "database": "db_analysis",
+        "database": "db_demo",
         "readonly": True,
         "is_mariadb": False,
     }
@@ -149,7 +149,7 @@ def test_readonly_grants_no_security_warning(tmp_path: Path, caplog) -> None:
         tmp_path,
         rows=[{
             "Grants for repdix_ro@%":
-                "GRANT SELECT, SHOW VIEW ON `db_analysis`.* "
+                "GRANT SELECT, SHOW VIEW ON `db_demo`.* "
                 "TO `repdix_ro`@`%`",
         }],
     )
@@ -185,7 +185,7 @@ def test_insert_privilege_logs_security_warning(
         tmp_path,
         rows=[{
             "Grants for repdix@%":
-                "GRANT SELECT, INSERT ON `db_analysis`.* TO `repdix`@`%`",
+                "GRANT SELECT, INSERT ON `db_demo`.* TO `repdix`@`%`",
         }],
     )
 

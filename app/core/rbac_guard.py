@@ -199,8 +199,8 @@ class RBACGuard:
             all_tables: Реальный список таблиц из БД в формате
                 "schema.table" (lower-case не обязателен). Нужен для
                 разворачивания правил "schema.*" в конкретные таблицы:
-                без него engine не смог бы сопоставить "db_analysis.*" с
-                "db_analysis.pbi_centers_monthly". Если None — правила
+                без него engine не смог бы сопоставить "db_demo.*" с
+                "db_demo.demo_centers_monthly". Если None — правила
                 "schema.*" не разворачиваются (возвращаются как есть).
         """
         self._load_config()

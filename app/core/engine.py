@@ -1,5 +1,5 @@
 # app/core/engine.py
-dv_file_version = '261223.03'
+dv_file_version = '261223.08'
 """Ядро repdix: диспетчер сообщений, не зависящий от мессенджера.
 
 Оценки ответов (кнопки 👍/👎 под итоговым анализом): хранение —
@@ -12,6 +12,7 @@ app/core/feedback_store.py (MySQL db_repdix.turn_feedback), отчёт
 fallback-значения по умолчанию.
 """
 
+import asyncio
 import hashlib
 import html
 import json
@@ -63,9 +64,16 @@ from app.core.technical_filter import is_technical, is_technical_qualified
 from app.core.uid_gen import uid_gen
 from app.core.validator import log_violation, strip_sql_comments, validate_sql
 from app.core.rbac_guard import RBACGuard
+from app.core.restrictions_config import load_restrictions
+from app.core.restrictions_guard import (
+    RestrictionsScopeError,
+    apply_restrictions_filter,
+)
+from app.core.restrictions_registry import RestrictionsRegistry
 from app.core.sql_complexity import SQLTooComplex, check_complexity
 from app.core.manual_sql_audit import log_manual_sql
 from app.core.settings import get_settings
+from app.core.user_manager import COMMAND_ACCESS, command_allowed
 from app.interfaces.base import ChatMessage, ChatResponse
 
 logger = logging.getLogger(__name__)
@@ -102,6 +110,18 @@ _TABLE_TOKEN_STOPWORDS = {
     "this", "that", "what", "when", "last", "latest", "json", "text",
     "the", "and", "for", "not", "all", "any", "new", "old", "top", "count",
 }
+
+# Упоминания ограниченных команд в строке справки; граница слова не даёт
+# совпадения вида /faq внутри /faqx. Ключи берутся из COMMAND_ACCESS
+# (app/core/user_manager.py) — единого источника истины по доступу к
+# командам, чтобы карта и регулярка не разъезжались. Маркеры в
+# config/help.md больше не используются: фильтрация
+# (_filter_help_by_access) опирается только на карту.
+_HELP_COMMAND_RE = re.compile(
+    r"/(" + "|".join(
+        re.escape(command[1:]) for command in COMMAND_ACCESS
+    ) + r")\b"
+)
 
 
 # ----------------------------------------------------------------------
@@ -220,6 +240,18 @@ class RepdixEngine:
         # Защита SELECT * по техническим колонкам дополнительно выполняется
         # фильтрацией результата в _format_sql_result().
         self.rbac = RBACGuard(technical_columns_getter=None)
+        # Реестр таблиц с колонками-ограничениями и фильтр ограничений
+        # данных (meta.restrictions; поля, описания и значения — в локальном
+        # конфиге config/restrictions.yaml). Реестр опрашивает
+        # information_schema через пул db_manager; TTL полного рефреша —
+        # engine.restrictions_registry_ttl_sec.
+        self.restrictions_registry = RestrictionsRegistry(
+            db_manager,
+            ttl_sec=get_settings().get_int(
+                "engine", "restrictions_registry_ttl_sec", 900,
+            ),
+            fields_getter=lambda: load_restrictions().field_names(),
+        )
         self.sessions = SessionStore(default_db=default_db)
         # Внутренняя телеметрия ходов в MySQL (схема db_repdix); запуск —
         # main.py (await engine.telemetry.start()), закрытие — _shutdown().
@@ -367,6 +399,71 @@ class RepdixEngine:
         except Exception:
             return "mysql"
 
+    @staticmethod
+    def _read_help_file() -> str:
+        """Читает текст справки config/help.md (вызывается через to_thread).
+
+        Returns:
+            Содержимое файла справки.
+
+        Raises:
+            FileNotFoundError: если файл справки отсутствует.
+        """
+        with open("config/help.md", "r", encoding="utf-8") as f:
+            return f.read()
+
+    def _filter_help_by_access(self, text: str, user_id: str) -> str:
+        """Оставляет в справке только команды, доступные пользователю.
+
+        Источник истины — карта COMMAND_ACCESS в app/core/user_manager.py
+        (та же, что используют проверки доступа в хэндлерах команд):
+        строка, упоминающая ограниченную команду, скрывается, если у
+        пользователя нет ни одного из прав на упомянутые команды (OR по
+        ключам доступа карты). Команд, которых нет в карте, справка не
+        касается.
+
+        Маркеры в config/help.md больше не используются и не обрабатываются:
+        фильтрация не зависит от оформления файла, поэтому «чистый»
+        config/help.md и устаревшие копии фильтруются одинаково.
+
+        Args:
+            text: Текст config/help.md.
+            user_id: ID пользователя.
+
+        Returns:
+            Отфильтрованный текст справки.
+        """
+        if self.user_manager is None:
+            # Отладочный запуск без менеджера пользователей — без фильтрации.
+            return text
+
+        # Права считаем один раз на весь документ (команд немного).
+        allowed = {
+            command: command_allowed(self.user_manager, user_id, command)
+            for command in COMMAND_ACCESS
+        }
+
+        def _mentions_hidden_command(line: str) -> bool:
+            """Упоминает ли строка недоступную пользователю команду."""
+            mentioned = _HELP_COMMAND_RE.findall(line)
+            if not mentioned:
+                return False
+            return not any(
+                allowed.get(f"/{name}", False) for name in mentioned
+            )
+
+        result: list[str] = []
+        for line in text.splitlines():
+            if _mentions_hidden_command(line):
+                continue
+            result.append(line)
+
+        out = "\n".join(result)
+        # Сохраняем завершающий перевод строки исходного файла.
+        if text.endswith("\n") and out:
+            out += "\n"
+        return out
+
     def _apply_sql_limit(self, sql: str) -> str:
         """Добавляет авто-LIMIT в ручной /sql-запрос, если его там нет.
 
@@ -383,6 +480,81 @@ class RepdixEngine:
         ):
             return sql
         return sql.rstrip() + f" LIMIT {self.max_rows_in_response}"
+
+    async def _apply_restrictions_filter(
+        self, sql: str, state: SessionState, user_id: str,
+    ) -> tuple[str, str | None]:
+        """Встраивает ограничения данных пользователя (meta.restrictions) в SQL.
+
+        Единая точка для обоих путей исполнения SQL (ручной /sql и LLM
+        tool-call execute_sql): ни один путь не обходит ограничение.
+        Ограничение ортогонально ролям — действует для всех, включая
+        админов (см. README, «Ограничения данных»).
+
+        Args:
+            sql: SQL после валидатора/RBAC/сложности/auto-LIMIT.
+            state: Состояние сессии (current_db, default_schema).
+            user_id: ID пользователя (владелец запроса).
+
+        Returns:
+            (sql, None) — запрос можно выполнять (исходный или переписанный
+            с фильтром field IN (...));
+            (sql, error_text) — запрос заблокирован (fail-closed): SQL не
+            переписан, выполнение запрещено, error_text — причина для
+            пользователя.
+        """
+        if self.user_manager is None or not user_id:
+            # Без менеджера пользователей (отладочный запуск) или без
+            # идентификатора источник ограничения недоступен — no-op.
+            return sql, None
+
+        scope = await asyncio.to_thread(
+            self.user_manager.get_restriction_scope, user_id
+        )
+        if not scope:
+            # Ограничение не задано (или задано некорректно) — весь дата.
+            return sql, None
+
+        config = await asyncio.to_thread(load_restrictions)
+        try:
+            filtered = await apply_restrictions_filter(
+                sql,
+                scope=scope,
+                db_name=state.current_db or "",
+                default_schema=self._get_default_schema(state),
+                registry=self.restrictions_registry,
+                exclude_tables=config.exclude_tables,
+            )
+        except RestrictionsScopeError as e:
+            logger.warning(
+                "Фильтр ограничений не применён (user=%s, db=%s): %s",
+                user_id, state.current_db, e,
+            )
+            return sql, str(e)
+        return filtered, None
+
+    async def _format_restriction_details(self, scope: dict[str, list[str]]) -> str:
+        """Собирает список ограничений пользователя для системного промпта.
+
+        Формат: «поле (описание): значение1, значение2; ...» — описания
+        берутся из config/restrictions.yaml (если поле описано); для
+        полей вне конфига выводится только имя.
+
+        Args:
+            scope: Ограничения пользователя {поле: [значения]}.
+
+        Returns:
+            Готовая строка подстановки в промпт restrictions_scope_hint.
+        """
+        config = await asyncio.to_thread(load_restrictions)
+        parts: list[str] = []
+        for field, values in scope.items():
+            title = field
+            rf = config.field_by_name(field)
+            if rf is not None and rf.description:
+                title = f"{field} ({rf.description})"
+            parts.append(f"{title}: {', '.join(values)}")
+        return "; ".join(parts)
 
     # ---------- Форматирование результата SQL ----------
     async def _format_sql_result(self, rows: list[dict], db_name: str | None = None,
@@ -608,7 +780,7 @@ class RepdixEngine:
         """MAX(<дата-колонка>) для таблицы с учётом схемы и диалекта БД.
 
         table_name может быть как коротким ("dialogs"), так и
-        fully-qualified ("db_itzamna.dialogs"). Если схема не указана —
+        fully-qualified ("db_demo2.dialogs"). Если схема не указана —
         подставляется схема по умолчанию текущей БД.
         """
         if state.current_db is None or self.db_manager is None:
@@ -665,21 +837,37 @@ class RepdixEngine:
         return None
 
     # ---------- Связи таблиц (текстом) ----------
+    @staticmethod
+    def _load_relations_map() -> dict:
+        """Синхронно читает секцию relations из config/relations.yaml.
+
+        Returns:
+            dict: словарь связей (пустой при отсутствии/ошибке файла).
+        """
+        try:
+            with open("config/relations.yaml", "r", encoding="utf-8") as f:
+                relations_data = yaml.safe_load(f) or {}
+        except (FileNotFoundError, yaml.YAMLError):
+            return {}
+        relations = relations_data.get("relations", {})
+        return relations if isinstance(relations, dict) else {}
+
+    async def _load_relations_map_async(self) -> dict:
+        """Читает config/relations.yaml в отдельном потоке (не блокирует loop)."""
+        return await asyncio.to_thread(self._load_relations_map)
+
+    async def _get_relations_text_async(
+        self, allowed_tables: list[str] | None = None,
+    ) -> str:
+        """Асинхронная обёртка _get_relations_text (чтение файла в to_thread)."""
+        return await asyncio.to_thread(self._get_relations_text, allowed_tables)
+
     def _get_relations_text(self, allowed_tables: list[str] | None = None) -> str:
         """Загружает связи из config/relations.yaml.
 
         Если allowed_tables задан — фильтрует по полному имени (schema.table).
         """
-        try:
-            with open("config/relations.yaml", "r", encoding="utf-8") as f:
-                relations_data = yaml.safe_load(f)
-        except (FileNotFoundError, yaml.YAMLError):
-            return ""
-
-        if not relations_data:
-            return ""
-
-        relations = relations_data.get("relations", {})
+        relations = self._load_relations_map()
         if not relations:
             return ""
 
@@ -749,7 +937,9 @@ class RepdixEngine:
             return None
 
         user_roles = (
-            self.user_manager.get_user_roles(state.user_id)
+            await asyncio.to_thread(
+                self.user_manager.get_user_roles, state.user_id
+            )
             if self.user_manager else []
         )
         logger.debug("RBAC: user_roles для %s: %s", state.user_id, user_roles)
@@ -868,7 +1058,7 @@ class RepdixEngine:
                     await self._describe_table(state, sch, tbl, table_rules, all_tables)
                 )
 
-            relations_text = self._get_relations_text(
+            relations_text = await self._get_relations_text_async(
                 allowed_tables=[f"{s}.{t}" for s, t, _ in relevant]
             )
             if relations_text:
@@ -892,7 +1082,7 @@ class RepdixEngine:
 
         Совпадения: подстрока в любую сторону или общий сегмент имени
         длиной ≥ 4 символов (например, "asr_training" предложит
-        "db_itzamna.c2t_asr_training_src"). Используется в детерминированной
+        "db_demo2.demo_asr_training_src"). Используется в детерминированной
         ветке ответа «таблица не найдена», чтобы предложить варианты.
 
         Returns:
@@ -926,7 +1116,7 @@ class RepdixEngine:
     def _text_mentions_table(text_lower: str, table: str) -> bool:
         """Проверяет, упоминается ли таблица в тексте (полностью или частями).
 
-        Примеры: "pbi_centers" в "покажи pbi_centers_monthly",
+        Примеры: "demo_centers" в "покажи demo_centers_monthly",
         "centers" в "топ по centers".
         """
         if not text_lower or not table:
@@ -938,7 +1128,7 @@ class RepdixEngine:
         if t in tokens:
             return True
 
-        # Части составного имени: pbi_centers_monthly -> centers, monthly
+        # Части составного имени: demo_centers_monthly -> centers, monthly
         for seg in t.split("_"):
             if len(seg) >= 3 and seg in tokens:
                 return True
@@ -1188,10 +1378,15 @@ class RepdixEngine:
                 and text not in ("/start", "/help")
                 and not text.startswith("/help ")
             ):
-                if (
-                    not self.user_manager.is_admin(user_id)
-                    and not self.user_manager.is_user_active(user_id)
-                ):
+                is_admin_user = await asyncio.to_thread(
+                    self.user_manager.is_admin, user_id
+                )
+                is_active_user = False
+                if not is_admin_user:
+                    is_active_user = await asyncio.to_thread(
+                        self.user_manager.is_user_active, user_id
+                    )
+                if not is_admin_user and not is_active_user:
                     return ChatResponse(
                         text="⏳ Ваша заявка на рассмотрении у администратора."
                     )
@@ -1200,10 +1395,17 @@ class RepdixEngine:
             if text == "/help":
                 state.last_model_used = "algorithm (command)"
                 try:
-                    with open("config/help.md", "r", encoding="utf-8") as f:
-                        audit_answer = f.read()
+                    audit_answer = await asyncio.to_thread(
+                        self._read_help_file
+                    )
                 except FileNotFoundError:
                     audit_answer = "Файл справки не найден. Используйте /db, /model, /sql."
+                # Справка показывается только с доступными пользователю
+                # командами (карта доступа COMMAND_ACCESS — см.
+                # _filter_help_by_access).
+                audit_answer = await asyncio.to_thread(
+                    self._filter_help_by_access, audit_answer, user_id
+                )
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1313,7 +1515,9 @@ class RepdixEngine:
             # ---------- /faq (отчёт и курируемые примеры, только админ) ----------
             if text == "/faq" or text.startswith("/faq "):
                 state.last_model_used = "algorithm (command)"
-                if self.user_manager is None or not self.user_manager.is_admin(user_id):
+                if not await asyncio.to_thread(
+                    command_allowed, self.user_manager, user_id, "/faq"
+                ):
                     audit_answer = "⛔ Команда /faq доступна только администратору."
                 else:
                     parts = text.split()
@@ -1351,7 +1555,9 @@ class RepdixEngine:
             # ---------- /feedback (отчёт по оценкам ответов, только админ) ----------
             if text == "/feedback" or text.startswith("/feedback "):
                 state.last_model_used = "algorithm (command)"
-                if self.user_manager is None or not self.user_manager.is_admin(user_id):
+                if not await asyncio.to_thread(
+                    command_allowed, self.user_manager, user_id, "/feedback"
+                ):
                     audit_answer = "⛔ Команда /feedback доступна только администратору."
                 else:
                     parts = text.split()
@@ -1374,7 +1580,9 @@ class RepdixEngine:
             # ---------- /errors (отчёт по падениям SQL, только админ) ----------
             if text == "/errors" or text.startswith("/errors "):
                 state.last_model_used = "algorithm (command)"
-                if self.user_manager is None or not self.user_manager.is_admin(user_id):
+                if not await asyncio.to_thread(
+                    command_allowed, self.user_manager, user_id, "/errors"
+                ):
                     audit_answer = "⛔ Команда /errors доступна только администратору."
                 else:
                     parts = text.split()
@@ -1494,7 +1702,10 @@ class RepdixEngine:
                         )
                         settings_default_schema = self._get_default_schema(state)
                         settings_roles = (
-                            self.user_manager.get_user_roles(state.user_id)
+                            await asyncio.to_thread(
+                                self.user_manager.get_user_roles,
+                                state.user_id,
+                            )
                             if self.user_manager else []
                         )
                         try:
@@ -1541,7 +1752,7 @@ class RepdixEngine:
                 if not fact:
                     audit_answer = (
                         "Напишите, что запомнить (например: "
-                        "/remember я работаю с центром 15_Типанова)"
+                        "/remember я работаю с центром Пример_Г)"
                     )
                 else:
                     state.long_term_facts.append(fact)
@@ -1687,9 +1898,12 @@ class RepdixEngine:
                 sql = text[5:].strip()
 
                 if self.user_manager:
-                    user_roles_check = self.user_manager.get_user_roles(user_id) or []
-                    is_admin_user = self.user_manager.is_admin(user_id)
-                    if not is_admin_user and "sql_executor" not in user_roles_check:
+                    # Админ или роль sql_executor (карта COMMAND_ACCESS);
+                    # без менеджера пользователей проверка пропускается —
+                    # отладочный запуск.
+                    if not await asyncio.to_thread(
+                        command_allowed, self.user_manager, user_id, "/sql"
+                    ):
                         log_violation(
                             user_id or "unknown", sql,
                             "/sql без роли sql_executor",
@@ -1710,7 +1924,9 @@ class RepdixEngine:
                     return ChatResponse(text=audit_answer)
 
                 if self.user_manager:
-                    user_roles = self.user_manager.get_user_roles(user_id) or []
+                    user_roles = await asyncio.to_thread(
+                        self.user_manager.get_user_roles, user_id
+                    ) or []
                     default_schema = self._get_default_schema(state)
                     logger.info(
                         "/sql: user_roles=%s, default_schema=%r, sql=%r",
@@ -1757,6 +1973,21 @@ class RepdixEngine:
 
                 audit_sql = sql
                 sql = self._apply_sql_limit(sql)
+
+                # Ограничения данных (meta.restrictions): до выполнения,
+                # поверх auto-LIMIT; fail-closed — ошибка блокирует запрос целиком.
+                sql, restriction_error = await self._apply_restrictions_filter(
+                    sql, state, user_id,
+                )
+                if restriction_error:
+                    log_violation(
+                        user_id or "unknown", audit_sql,
+                        f"restrictions: {restriction_error}",
+                    )
+                    audit_answer = f"⛔ {restriction_error}"
+                    self._log_audit(state, msg, audit_question, audit_answer)
+                    return ChatResponse(text=audit_answer)
+
                 sql_for_exec = strip_sql_comments(sql)
 
                 start_time = time.perf_counter()
@@ -1975,7 +2206,9 @@ class RepdixEngine:
                     # пробует «чужую» схему, получает отказ RBAC и пользователь
                     # видит отказ там, где на самом деле всё доступно).
                     prompt_roles = (
-                        self.user_manager.get_user_roles(state.user_id)
+                        await asyncio.to_thread(
+                            self.user_manager.get_user_roles, state.user_id
+                        )
                         if self.user_manager else []
                     )
                     if "admin" not in prompt_roles:
@@ -2009,12 +2242,31 @@ class RepdixEngine:
                 # «вопрос → проверенный SQL».
                 faq_block = await self._faq_examples_block(msg.text or "")
 
+                # Ограничения данных (meta.restrictions): модель должна
+                # знать scope пользователя, иначе предлагает SQL по чужим
+                # значениям (платформа их отфильтрует, но пользователь
+                # получит пустой/усечённый результат без объяснения).
+                restrictions_block = ""
+                if self.user_manager is not None:
+                    scope = await asyncio.to_thread(
+                        self.user_manager.get_restriction_scope, state.user_id
+                    )
+                    if scope:
+                        restrictions_block = (
+                            "\n\n"
+                            + settings.prompt("restrictions_scope_hint").replace(
+                                "{details}",
+                                await self._format_restriction_details(scope),
+                            )
+                        )
+
                 _now = datetime.now().strftime("%Y-%m-%d %H:%M:%S %A")
                 system_content = (
                     base_prompt
                     + "\n\n" + settings.prompt("today_hint").replace("{date}", _now)
                     + last_sqls_block
                     + faq_block
+                    + restrictions_block
                     + (("\n\n" + schema) if schema else "")
                 )
 
@@ -2151,7 +2403,7 @@ class RepdixEngine:
                     user_content = msg.text
                 messages.append({"role": "user", "content": user_content})
 
-                # ---------- ЦИКЛ АГЕНТА (до 5 шагов) ----------
+                # ---------- ЦИКЛ АГЕНТА (до AGENT_MAX_STEPS шагов) ----------
                 max_steps = self.agent_max_steps
                 step = 0
                 final_text = ""
@@ -2233,9 +2485,9 @@ class RepdixEngine:
                                 continue
 
                             if self.user_manager:
-                                user_roles = (
-                                    self.user_manager.get_user_roles(user_id) or []
-                                )
+                                user_roles = await asyncio.to_thread(
+                                    self.user_manager.get_user_roles, user_id
+                                ) or []
                                 safe_table = f"`{table_name.replace('.', '`.`')}`" if '.' in table_name else f"`{table_name}`"
                                 rbac_ok, rbac_msg = self.rbac.validate_sql(
                                     f"SELECT 1 FROM {safe_table}",
@@ -2254,11 +2506,7 @@ class RepdixEngine:
                                     })
                                     continue
 
-                            try:
-                                with open("config/relations.yaml", "r", encoding="utf-8") as f:
-                                    relations_data = (yaml.safe_load(f) or {}).get("relations", {})
-                            except (FileNotFoundError, yaml.YAMLError):
-                                relations_data = {}
+                            relations_data = await self._load_relations_map_async()
 
                             table_relations = relations_data.get(table_name, [])
 
@@ -2316,7 +2564,9 @@ class RepdixEngine:
                             continue
 
                         if self.user_manager:
-                            user_roles = self.user_manager.get_user_roles(user_id) or []
+                            user_roles = await asyncio.to_thread(
+                                self.user_manager.get_user_roles, user_id
+                            ) or []
                             logger.info(
                                 "tool_call execute_sql: user_roles=%s, default_schema=%r, sql=%r",
                                 user_roles, default_schema, sql,
@@ -2412,6 +2662,33 @@ class RepdixEngine:
                                 sql = sql.rstrip() + " LIMIT 10"
                             else:
                                 sql = sql.rstrip() + f" LIMIT {self.max_rows_in_response}"
+
+                        # Ограничения данных (meta.restrictions): до
+                        # выполнения, поверх auto-LIMIT; fail-closed —
+                        # модель получает tool-сообщение с причиной и не
+                        # выполняет запрос.
+                        sql, restriction_error = await self._apply_restrictions_filter(
+                            sql, state, user_id,
+                        )
+                        if restriction_error:
+                            logger.warning(
+                                "tool_call execute_sql: запрос заблокирован "
+                                "фильтром ограничений данных (user=%s)", user_id,
+                            )
+                            log_violation(
+                                user_id or "unknown", audit_sql,
+                                f"restrictions: {restriction_error}",
+                            )
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tool_call["id"],
+                                "content": (
+                                    f"⛔ {restriction_error} "
+                                    "Сообщи пользователю причину отказа и НЕ придумывай результат."
+                                ),
+                            })
+                            continue
+
                         sql_for_exec = strip_sql_comments(sql)
 
                         start_time = time.perf_counter()
@@ -3551,7 +3828,8 @@ class RepdixEngine:
         # берёт мету сначала отсюда (см. _remember_turn_meta).
         self._remember_turn_meta(
             turn_uid=data["turn_uid"], user_id=msg.user_id,
-            model=data["model_used"], question=question,
+            model=state.current_model_display or data["model_used"],
+            question=question,
         )
 
     def _accumulate_usage(self, state: SessionState,

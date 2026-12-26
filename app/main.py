@@ -1,5 +1,5 @@
 # app/main.py
-dv_file_version = '261207.02'
+dv_file_version = '261223.01'
 """Точка входа repdix: выбор адаптера и запуск event loop"""
 
 import asyncio
@@ -17,6 +17,7 @@ from app.core.cache_manager import CacheManager
 from app.core.db_manager import DBManager
 from app.core.engine import RepdixEngine
 from app.core.llm_client import LLMClient
+from app.core.restrictions_config import load_restrictions
 from app.core.user_manager import UserManager
 from app.interfaces.cli_adapter import CLIAdapter
 from app.interfaces.telegram_adapter import TelegramAdapter
@@ -197,6 +198,61 @@ def _build_adapter(engine: RepdixEngine):
 
 
 # ----------------------------------------------------------------------
+# Реестр ограничений данных
+# ----------------------------------------------------------------------
+async def _warmup_restrictions(engine: RepdixEngine) -> None:
+    """Прогрев реестра ограничений и сверка scope пользователей при старте.
+
+    - Реестр: полный рефреш по каждой настроенной БД (чтобы точечные
+      запросы не ложились на первый запрос пользователя).
+    - Сверка: поля/значения meta.restrictions из users.yaml против
+      config/restrictions.yaml — WARNING о неизвестных полях/значениях
+      (диагностика расхождений конфига и выданных прав).
+
+    Fail-soft: все ошибки логируются и не мешают запуску.
+    """
+    try:
+        for db_name in engine.db_manager.get_db_names():
+            await engine.restrictions_registry.refresh(db_name)
+    except Exception as e:
+        logger.warning("Прогрев реестра ограничений не удался: %s", e)
+
+    if engine.user_manager is None:
+        return
+    try:
+        config = await asyncio.to_thread(load_restrictions)
+        if config.is_empty:
+            return
+        users = await asyncio.to_thread(engine.user_manager.list_users, False)
+        for user in users:
+            uid = str(user.get("id", ""))
+            scope = await asyncio.to_thread(
+                engine.user_manager.get_restriction_scope, uid,
+            )
+            if not scope:
+                continue
+            for field, values in scope.items():
+                rf = config.field_by_name(field)
+                if rf is None:
+                    logger.warning(
+                        "Пользователь %s: поле ограничений '%s' отсутствует "
+                        "в config/restrictions.yaml", uid, field,
+                    )
+                    continue
+                if rf.values:
+                    unknown = [v for v in values if v not in rf.values]
+                    if unknown:
+                        logger.warning(
+                            "Пользователь %s: поле '%s' — неизвестные "
+                            "значения: %s", uid, field, ", ".join(unknown),
+                        )
+    except Exception as e:
+        logger.warning(
+            "Сверка ограничений пользователей с restrictions.yaml не удалась: %s", e,
+        )
+
+
+# ----------------------------------------------------------------------
 # Точка входа
 # ----------------------------------------------------------------------
 async def main() -> None:
@@ -241,6 +297,10 @@ async def main() -> None:
     # Fail-soft: при ошибке подключения/создания схемы бот работает без
     # телеметрии (WARNING в логе).
     await engine.telemetry.start()
+
+    # Реестр ограничений данных: прогрев кэшей по всем БД + сверка scope
+    # пользователей с config/restrictions.yaml (fail-soft).
+    await _warmup_restrictions(engine)
 
     # --- Адаптер ---
     adapter = _build_adapter(engine)

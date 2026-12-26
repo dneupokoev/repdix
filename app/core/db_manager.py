@@ -1,5 +1,5 @@
 # app/core/db_manager.py
-dv_file_version = '261207.03'
+dv_file_version = '261223.01'
 """Менеджер подключений к базам данных (MySQL / MariaDB)."""
 
 import asyncio
@@ -128,7 +128,11 @@ class DBManager:
         return conf if isinstance(conf, dict) else {}
 
     def get_db_type(self, name: str) -> str:
-        """Возвращает тип БД (mysql/mariadb) в нижнем регистре."""
+        """Возвращает значение поля type из конфига БД в нижнем регистре.
+
+        Поддерживается только ``mysql`` (обслуживает и MySQL, и MariaDB);
+        MariaDB задаётся отдельным флагом ``is_mariadb: true``.
+        """
         return (self.get_db_config(name).get('type') or '').lower()
 
     def get_db_description(self, name: str) -> str:
@@ -391,7 +395,8 @@ class DBManager:
 
         else:
             raise NotImplementedError(
-                f"db type {db_type} not supported (only mysql/mariadb)"
+                f"db type {db_type} not supported "
+                "(use type: mysql; for MariaDB set is_mariadb: true)"
             )
 
     async def _check_mysql_grants(self, name: str, pool) -> None:
@@ -515,7 +520,8 @@ class DBManager:
 
         else:
             raise NotImplementedError(
-                f"db type {db_type} not supported (only mysql/mariadb)"
+                f"db type {db_type} not supported "
+                "(use type: mysql; for MariaDB set is_mariadb: true)"
             )
 
     # ------------------------------------------------------------------
@@ -576,7 +582,8 @@ class DBManager:
             value_key = "table_name"
         else:
             raise NotImplementedError(
-                f"db type {db_type} not supported (only mysql/mariadb)"
+                f"db type {db_type} not supported "
+                "(use type: mysql; for MariaDB set is_mariadb: true)"
             )
 
         result: list[str] = []
@@ -641,7 +648,8 @@ class DBManager:
 
         else:
             raise NotImplementedError(
-                f"db type {db_type} not supported (only mysql/mariadb)"
+                f"db type {db_type} not supported "
+                "(use type: mysql; for MariaDB set is_mariadb: true)"
             )
 
     # ------------------------------------------------------------------

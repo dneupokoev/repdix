@@ -1,5 +1,5 @@
 # app/core/sql_complexity.py
-dv_file_version = '261207.02'
+dv_file_version = '261223.01'
 """Проверка сложности SQL-запроса ДО выполнения.
 
 Модуль закрывает класс запросов, которые формально безопасны (проходят
@@ -138,6 +138,15 @@ def check_complexity(
         # Неизвестный диалект: конфигурационная ошибка, но fail-closed.
         logger.error("Неизвестный диалект SQL %r: %s", dialect_name, e)
         raise SQLTooComplex(f"Неизвестный диалект SQL: {dialect_name}") from e
+    except RecursionError:
+        # Экстремально глубокая вложенность при парсинге — fail-closed.
+        logger.warning(
+            "SQL не разобран sqlglot (диалект %s): превышена глубина рекурсии",
+            dialect_name,
+        )
+        raise SQLTooComplex(
+            "Не удалось разобрать SQL: слишком глубокая вложенность."
+        ) from None
 
     if tree is None:
         logger.warning("sqlglot вернул пустое дерево для SQL")

@@ -1,5 +1,5 @@
 # app/core/user_manager.py
-dv_file_version = '261207.01'
+dv_file_version = '261223.05'
 """Управление пользователями repdix через config/users.yaml"""
 
 import asyncio
@@ -28,8 +28,35 @@ _USERS_HEADER = (
     "#   roles         — список ролей (admin, sales_manager...)\n"
     "#   comment       — Заметки администратора\n"
     "#   meta          — JSON с произвольными данными (db_login, branch_id...)\n"
+    "#                     meta.restrictions — dict ограничений данных\n"
+    "#                     {поле: [значения]} (поля из config/restrictions.yaml);\n"
+    "#                     пусто/нет — без ограничений\n"
     "# ==========================================================\n\n"
 )
+
+
+def _clean_restrictions(raw: object) -> dict[str, list[str]]:
+    """Очистить dict ограничений: {поле: [непустые строковые значения]}.
+
+    Args:
+        raw: значение meta.restrictions (может быть чем угодно).
+
+    Returns:
+        Dict с очищенными полями и значениями; мусорные записи отброшены
+        (не-dict raw, пустое имя поля, не-список значений, список после
+        очистки пуст). Пустой результат — ограничений нет.
+    """
+    cleaned: dict[str, list[str]] = {}
+    if not isinstance(raw, dict):
+        return cleaned
+    for field, values in raw.items():
+        name = str(field).strip()
+        if not name or not isinstance(values, list):
+            continue
+        vals = [str(v).strip() for v in values if str(v).strip()]
+        if vals:
+            cleaned[name] = vals
+    return cleaned
 
 
 class UserManager:
@@ -76,7 +103,7 @@ class UserManager:
 
         try:
             current_mtime = os.path.getmtime(self.users_yaml_path)
-            if current_mtime > self._users_mtime:
+            if current_mtime != self._users_mtime:
                 with open(self.users_yaml_path, "r", encoding="utf-8") as f:
                     data = yaml.safe_load(f) or {}
 
@@ -117,6 +144,25 @@ class UserManager:
             roles = user_data.get("roles", [])
             return list(roles) if isinstance(roles, list) else []
         return []
+
+    def get_restriction_scope(self, user_id: str) -> dict[str, list[str]] | None:
+        """Возвращает ограничения данных пользователя (meta.restrictions).
+
+        Ограничение ортогонально ролям: действует для всех, включая
+        админов (см. README, «Ограничения данных»). Поля, их описания
+        и допустимые значения — в локальном конфиге config/restrictions.yaml.
+
+        Returns:
+            Непустой dict {поле: [значения]}; None — ограничений нет
+            (пользователя/поля/dict нет, все списки пусты или тип неверен).
+        """
+        user_data = self.get_user(user_id)
+        if not user_data:
+            return None
+        meta = user_data.get("meta")
+        if not isinstance(meta, dict):
+            return None
+        return _clean_restrictions(meta.get("restrictions")) or None
 
     def is_user_active(self, user_id: str) -> bool:
         """True, если пользователь активен (is_active: True)."""
@@ -336,6 +382,7 @@ class UserManager:
         user_id: str,
         role: str = "viewer",
         roles: list[str] | None = None,
+        restrictions: dict[str, list[str]] | None = None,
     ) -> bool:
         """Ставит is_active: True и добавляет роль(и) пользователю.
 
@@ -343,6 +390,9 @@ class UserManager:
             user_id: Telegram ID.
             role: Одна роль (для обратной совместимости).
             roles: Список ролей (приоритетнее role). Если задан — используется он.
+            restrictions: Dict ограничений данных {поле: [значения]}
+                (meta.restrictions). None — не трогать ограничения;
+                пустой dict — снять ограничения.
 
         Returns:
             True при успехе.
@@ -369,13 +419,25 @@ class UserManager:
                     current_roles.append(r)
             users[uid]["roles"] = current_roles
 
+            if restrictions is not None:
+                meta = users[uid].get("meta")
+                if not isinstance(meta, dict):
+                    meta = {}
+                meta = dict(meta)
+                cleaned = _clean_restrictions(restrictions)
+                if cleaned:
+                    meta["restrictions"] = cleaned
+                else:
+                    meta.pop("restrictions", None)
+                users[uid]["meta"] = meta
+
             # Предупреждение: viewer не имеет доступа к таблицам
             if current_roles == ["viewer"] or (
                 "viewer" in current_roles and len(current_roles) == 1
             ):
                 logger.warning(
                     "approve_user: %s одобрен с ролью viewer (нет доступа к таблицам). "
-                    "Назначьте рабочую роль (sales_manager, role_c2t_queue_analysis и т.п.).",
+                    "Назначьте рабочую роль (sales_manager, role_demo_queue_analysis и т.п.).",
                     uid,
                 )
 
@@ -513,6 +575,40 @@ class UserManager:
             users[uid]["roles"] = cleaned
             return self._save_users_yaml(users)
 
+    async def set_user_restrictions(
+        self, user_id: str, restrictions: dict[str, list[str]],
+    ) -> bool:
+        """Устанавливает ограничения данных (meta.restrictions) для админ-панели.
+
+        Прочие ключи meta сохраняются. Пустой dict снимает ограничения
+        (полный доступ к данным). Значения не проверяются по
+        config/restrictions.yaml — это делает UI-клавиатура и startup-lint
+        в main.py.
+
+        Returns:
+            True при успехе.
+        """
+        uid = self._validate_user_id(user_id)
+        if uid is None:
+            return False
+
+        cleaned = _clean_restrictions(restrictions)
+
+        async with self._lock:
+            users = self._load_users_yaml().copy()
+            if uid not in users:
+                return False
+            meta = users[uid].get("meta")
+            if not isinstance(meta, dict):
+                meta = {}
+            meta = dict(meta)
+            if cleaned:
+                meta["restrictions"] = cleaned
+            else:
+                meta.pop("restrictions", None)
+            users[uid]["meta"] = meta
+            return self._save_users_yaml(users)
+
     async def toggle_user_active(self, user_id: str) -> tuple[bool, bool]:
         """Переключает is_active пользователя (для админ-панели).
 
@@ -617,3 +713,99 @@ class UserManager:
                     logger.info("Администраторы синхронизированы с users.yaml")
                 else:
                     logger.error("Не удалось синхронизировать администраторов")
+
+
+# ----------------------------------------------------------------------
+# Единая карта доступа к командам.
+#
+# Источник истины «кто какой командой может пользоваться»: её используют
+# и фильтр справки (_filter_help_by_access в engine.py), и проверки
+# доступа в хэндлерах команд (engine.py, telegram_adapter.py) — разъезд
+# между справкой и реальными проверками исключён.
+#
+# Формат: команда -> кортеж ключей доступа. Семантика — ИЛИ: достаточно
+# ЛЮБОГО из ключей. Ключи двух видов:
+#
+#   Специальные ключи (НЕ роли из users.yaml/roles.yaml):
+#     "admin"     — is_admin: ADMIN_USERS из env ИЛИ роль `admin` из
+#                   users.yaml;
+#     "env-admin" — is_env_admin: только ADMIN_USERS из env. Это не
+#                   роль нигде; различие сознательное — панель /users
+#                   защищена от правки users.yaml (README §6, «Защита
+#                   админов»).
+#
+#   Роли:
+#     <роль>      — роль из users.yaml (например, sql_executor),
+#                   проверяется по get_user_roles. Роли из roles.yaml
+#                   (доступ к таблицам/полям) здесь не проверяются —
+#                   карта только о командах.
+#
+# Команд, которых нет в карте, — публичные (доступны всем). Пустой
+# кортеж ключей означает «никому» (fail-closed), а не «всем».
+#
+# Как расширять:
+#   • дать команде ещё роль — дописать ключ в кортеж:
+#     "/sql": ("admin", "sql_executor", "auditor");
+#   • новая ограниченная команда — добавить строку с нужными ключами;
+#   • сделать команду публичной — удалить её из карты.
+# Правка намеренно в коде, а не в YAML: опечатка в конфиге молча открыла
+# бы команду, а здесь изменение security-политики идёт под ревью.
+# ----------------------------------------------------------------------
+COMMAND_ACCESS: dict[str, tuple[str, ...]] = {
+    "/users": ("env-admin",),
+    "/sql": ("admin", "sql_executor"),
+    "/faq": ("admin",),
+    "/feedback": ("admin",),
+    "/errors": ("admin",),
+}
+
+
+def command_allowed(
+    user_manager: UserManager | None,
+    user_id: str,
+    command: str,
+) -> bool:
+    """Проверяет право пользователя на команду по карте COMMAND_ACCESS.
+
+    Функция синхронная (примитивы UserManager читают память процесса);
+    вызывающая сторона при необходимости оборачивает её в
+    ``asyncio.to_thread`` — как это делается в хэндлерах engine и
+    адаптера.
+
+    Args:
+        user_manager: менеджер пользователей; ``None`` — отладочный
+            запуск без менеджера (fail-closed: ограниченная команда
+            запрещена, публичная разрешена).
+        user_id: ID пользователя.
+        command: команда с ведущим слэшем, например ``"/sql"``.
+
+    Returns:
+        ``True`` — доступ разрешён (команда публична либо есть хотя бы
+        один из ключей доступа); ``False`` — отказ (в том числе если в
+        карте неизвестный ключ или пустой кортеж ключей — fail-closed:
+        такая команда недоступна никому, даже админу).
+    """
+    required = COMMAND_ACCESS.get(command)
+    if required is None:
+        # Публичная команда — карта её не ограничивает.
+        return True
+    if user_manager is None:
+        # Без менеджера пользователей права проверить нельзя — отказ.
+        return False
+
+    is_admin_user = user_manager.is_admin(user_id)
+    roles: list[str] | None = None
+    for key in required:
+        if key == "admin":
+            if is_admin_user:
+                return True
+        elif key == "env-admin":
+            if user_manager.is_env_admin(user_id):
+                return True
+        else:
+            if roles is None:
+                roles = user_manager.get_user_roles(user_id) or []
+            if key in roles:
+                return True
+    # Ни один из ключей не подошёл (включая неизвестный ключ) — отказ.
+    return False

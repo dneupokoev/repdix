@@ -1,5 +1,5 @@
 # app/core/technical_filter.py
-dv_file_version = '261207.01'
+dv_file_version = '261223.01'
 """Скрытие технических таблиц и колонок по префиксам имени.
 
 Префиксы читаются из env ``TECHNICAL_PREFIXES`` (список через запятую),
@@ -8,7 +8,6 @@ dv_file_version = '261207.01'
 """
 
 import os
-import re
 
 DEFAULT_PREFIXES = ("technical_",)
 

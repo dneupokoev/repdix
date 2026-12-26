@@ -23,23 +23,23 @@ ROLES_YAML = """
 roles:
   analyst:
     tables:
-      db_analysis.pbi_centers_monthly:
+      db_demo.demo_centers_monthly:
         allowed_columns: "*"
-      db_analysis.pbi_dialogs:
+      db_demo.demo_dialogs:
         allowed_columns: "*"
   asr_reviewer:
     tables:
-      db_itzamna.c2t_asr_training_src:
+      db_demo2.demo_asr_training_src:
         allowed_columns: "*"
-      db_itzamna.c2t_queue_transcrib:
+      db_demo2.demo_queue_transcrib:
         allowed_columns: "*"
 """
 
 ALL_TABLES = [
-    "db_analysis.pbi_centers_monthly",
-    "db_analysis.pbi_dialogs",
-    "db_itzamna.c2t_asr_training_src",
-    "db_itzamna.c2t_queue_transcrib",
+    "db_demo.demo_centers_monthly",
+    "db_demo.demo_dialogs",
+    "db_demo2.demo_asr_training_src",
+    "db_demo2.demo_queue_transcrib",
 ]
 
 COLUMNS = [
@@ -49,7 +49,7 @@ COLUMNS = [
 
 
 def _make_engine(tmp_path: Path, user_roles: list[str]) -> RepdixEngine:
-    """Движок с мок-БД (дефолтная схема db_analysis) и реальным RBACGuard."""
+    """Движок с мок-БД (дефолтная схема db_demo) и реальным RBACGuard."""
     um = MagicMock()
     um.get_user_roles.return_value = user_roles
     um.is_user_active.return_value = True
@@ -66,10 +66,10 @@ def _make_engine(tmp_path: Path, user_roles: list[str]) -> RepdixEngine:
     engine.rbac = RBACGuard(roles_config_path=str(roles_file))
 
     db = engine.db_manager
-    db.get_schemas = AsyncMock(return_value=["db_analysis", "db_itzamna"])
+    db.get_schemas = AsyncMock(return_value=["db_demo", "db_demo2"])
     db.get_table_list = AsyncMock(return_value=list(ALL_TABLES))
     db.get_db_config = MagicMock(
-        return_value={"type": "mysql", "database": "db_analysis"},
+        return_value={"type": "mysql", "database": "db_demo"},
     )
     db.get_db_type = MagicMock(return_value="mysql")
     db.get_table_schema = AsyncMock(return_value=list(COLUMNS))
@@ -83,18 +83,18 @@ def _msg(text: str) -> ChatMessage:
 
 
 def test_short_name_found_in_other_schema(tmp_path: Path) -> None:
-    """Таблица db_itzamna найдена по короткому имени (дефолт — db_analysis)."""
+    """Таблица db_demo2 найдена по короткому имени (дефолт — db_demo)."""
     engine = _make_engine(tmp_path, ["asr_reviewer"])
 
     response = asyncio.run(
-        engine.process_message(_msg("c2t_asr_training_src"))
+        engine.process_message(_msg("demo_asr_training_src"))
     )
 
     assert "не найдена" not in response.text
     assert "⛔" not in response.text
     # Структура запрошена именно в той схеме, где таблица существует.
     assert engine.db_manager.get_table_schema.await_args.args == (
-        "main_db", "c2t_asr_training_src", "db_itzamna",
+        "main_db", "demo_asr_training_src", "db_demo2",
     )
 
 
@@ -103,12 +103,12 @@ def test_qualified_name_accepted(tmp_path: Path) -> None:
     engine = _make_engine(tmp_path, ["asr_reviewer"])
 
     response = asyncio.run(
-        engine.process_message(_msg("db_itzamna.c2t_queue_transcrib"))
+        engine.process_message(_msg("db_demo2.demo_queue_transcrib"))
     )
 
     assert "не найдена" not in response.text
     assert engine.db_manager.get_table_schema.await_args.args == (
-        "main_db", "c2t_queue_transcrib", "db_itzamna",
+        "main_db", "demo_queue_transcrib", "db_demo2",
     )
 
 
@@ -117,7 +117,7 @@ def test_exists_but_no_access(tmp_path: Path) -> None:
     engine = _make_engine(tmp_path, ["analyst"])
 
     response = asyncio.run(
-        engine.process_message(_msg("c2t_asr_training_src"))
+        engine.process_message(_msg("demo_asr_training_src"))
     )
 
     assert "⛔" in response.text
@@ -134,7 +134,7 @@ def test_not_found_suggests_similar(tmp_path: Path) -> None:
 
     assert "не найдена" in response.text
     assert (
-        "Похожие доступные таблицы: db_itzamna.c2t_asr_training_src"
+        "Похожие доступные таблицы: db_demo2.demo_asr_training_src"
         in response.text
     )
 
@@ -155,11 +155,11 @@ def test_time_context_uses_found_schema(tmp_path: Path) -> None:
     )
 
     response = asyncio.run(
-        engine.process_message(_msg("c2t_asr_training_src"))
+        engine.process_message(_msg("demo_asr_training_src"))
     )
 
     assert "Последняя запись" in response.text
     assert "2026-12-20" in response.text
     # MAX посчитан именно для схемы, где таблица существует.
     sql = engine.db_manager.execute_query.await_args.args[1]
-    assert "`db_itzamna`.`c2t_asr_training_src`" in sql
+    assert "`db_demo2`.`demo_asr_training_src`" in sql

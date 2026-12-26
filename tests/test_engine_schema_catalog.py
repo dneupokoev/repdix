@@ -22,23 +22,23 @@ ROLES_YAML = """
 roles:
   analyst:
     tables:
-      db_analysis.pbi_centers_monthly:
+      db_demo.demo_centers_monthly:
         allowed_columns: "*"
-      db_analysis.pbi_dialogs:
+      db_demo.demo_dialogs:
         allowed_columns: "*"
   asr_reviewer:
     tables:
-      db_itzamna.c2t_asr_training_src:
+      db_demo2.demo_asr_training_src:
         allowed_columns: "*"
-      db_itzamna.c2t_queue_transcrib:
+      db_demo2.demo_queue_transcrib:
         allowed_columns: "*"
 """
 
 ALL_TABLES = [
-    "db_analysis.pbi_centers_monthly",
-    "db_analysis.pbi_dialogs",
-    "db_itzamna.c2t_asr_training_src",
-    "db_itzamna.c2t_queue_transcrib",
+    "db_demo.demo_centers_monthly",
+    "db_demo.demo_dialogs",
+    "db_demo2.demo_asr_training_src",
+    "db_demo2.demo_queue_transcrib",
 ]
 
 
@@ -60,10 +60,10 @@ def _make_engine(tmp_path: Path, user_roles: list[str]) -> RepdixEngine:
     engine.rbac = RBACGuard(roles_config_path=str(roles_file))
 
     db = engine.db_manager
-    db.get_schemas = AsyncMock(return_value=["db_analysis", "db_itzamna"])
+    db.get_schemas = AsyncMock(return_value=["db_demo", "db_demo2"])
     db.get_table_list = AsyncMock(return_value=list(ALL_TABLES))
     db.get_db_config = MagicMock(
-        return_value={"type": "mysql", "database": "db_analysis"},
+        return_value={"type": "mysql", "database": "db_demo"},
     )
     db.get_db_type = MagicMock(return_value="mysql")
     db.get_table_schema = AsyncMock(return_value=[
@@ -78,27 +78,27 @@ def test_catalog_shows_all_schemas_after_topic_switch(
 ) -> None:
     """Выручка → ASR: каталог содержит таблицы ОБОИХ схем.
 
-    История и last_sqls продолжают матчить pbi_centers_monthly, но каталог
-    имён должен включать и таблицы db_itzamna (корневая причина RC1).
+    История и last_sqls продолжают матчить demo_centers_monthly, но каталог
+    имён должен включать и таблицы db_demo2 (корневая причина RC1).
     """
     engine = _make_engine(tmp_path, ["analyst", "asr_reviewer"])
     state = engine.sessions.get("u1")
     state.history = [
         {"role": "user", "content": "покажи выручку по центрам"},
-        {"role": "assistant", "content": "выручка в pbi_centers_monthly"},
+        {"role": "assistant", "content": "выручка в demo_centers_monthly"},
     ]
     state.last_sqls = [
-        "SELECT revenue FROM db_analysis.pbi_centers_monthly LIMIT 10",
+        "SELECT revenue FROM db_demo.demo_centers_monthly LIMIT 10",
     ]
 
     result = asyncio.run(
         engine._get_db_schema(state, "как дела с распознаванием?")
     )
 
-    assert "db_itzamna: " in result
-    assert "c2t_asr_training_src" in result
-    assert "c2t_queue_transcrib" in result
-    assert "pbi_centers_monthly" in result
+    assert "db_demo2: " in result
+    assert "demo_asr_training_src" in result
+    assert "demo_queue_transcrib" in result
+    assert "demo_centers_monthly" in result
 
 
 def test_catalog_present_without_matches(tmp_path: Path) -> None:
@@ -115,15 +115,15 @@ def test_catalog_present_without_matches(tmp_path: Path) -> None:
 
 
 def test_catalog_trimmed_by_rbac(tmp_path: Path) -> None:
-    """Роль analyst: каталог содержит только таблицы db_analysis."""
+    """Роль analyst: каталог содержит только таблицы db_demo."""
     engine = _make_engine(tmp_path, ["analyst"])
     state = engine.sessions.get("u1")
 
     result = asyncio.run(engine._get_db_schema(state, "как дела?"))
 
-    assert "pbi_centers_monthly" in result
-    assert "db_itzamna" not in result
-    assert "c2t_asr" not in result
+    assert "demo_centers_monthly" in result
+    assert "db_demo2" not in result
+    assert "demo_asr" not in result
 
 
 def test_no_access_message(tmp_path: Path) -> None:
@@ -142,14 +142,14 @@ def test_fields_only_for_relevant_tables(tmp_path: Path) -> None:
     state = engine.sessions.get("u1")
 
     result = asyncio.run(
-        engine._get_db_schema(state, "что в таблице c2t_asr_training_src?")
+        engine._get_db_schema(state, "что в таблице demo_asr_training_src?")
     )
 
-    assert "Таблица: db_itzamna.c2t_asr_training_src" in result
+    assert "Таблица: db_demo2.demo_asr_training_src" in result
     assert "- id (bigint): ID" in result
     # Несвязанная таблица: имя есть в каталоге, поля не описаны.
-    assert "pbi_centers_monthly" in result
-    assert "Таблица: db_analysis.pbi_centers_monthly" not in result
+    assert "demo_centers_monthly" in result
+    assert "Таблица: db_demo.demo_centers_monthly" not in result
     assert result.count("Таблица: ") == 1
 
 
@@ -158,19 +158,19 @@ def test_filter_uses_only_last_sql(tmp_path: Path) -> None:
     engine = _make_engine(tmp_path, ["analyst", "asr_reviewer"])
     state = engine.sessions.get("u1")
     state.last_sqls = [
-        "SELECT * FROM db_analysis.pbi_centers_monthly",
-        "SELECT * FROM db_itzamna.c2t_asr_training_src",
+        "SELECT * FROM db_demo.demo_centers_monthly",
+        "SELECT * FROM db_demo2.demo_asr_training_src",
     ]
     target = [
-        ("db_analysis", "pbi_centers_monthly", None),
-        ("db_analysis", "pbi_dialogs", None),
-        ("db_itzamna", "c2t_asr_training_src", None),
-        ("db_itzamna", "c2t_queue_transcrib", None),
+        ("db_demo", "demo_centers_monthly", None),
+        ("db_demo", "demo_dialogs", None),
+        ("db_demo2", "demo_asr_training_src", None),
+        ("db_demo2", "demo_queue_transcrib", None),
     ]
 
     relevant, matched = engine._filter_target_tables(target, state, "")
 
     assert matched is True
     assert {table for _schema, table, _rules in relevant} == {
-        "c2t_asr_training_src",
+        "demo_asr_training_src",
     }

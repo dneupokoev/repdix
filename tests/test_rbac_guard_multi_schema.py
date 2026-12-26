@@ -18,7 +18,7 @@ roles:
         allowed_columns: "*"
   reader_schema:
     tables:
-      "db_analysis.*":
+      "db_demo.*":
         allowed_columns: "*"
 """
 
@@ -57,18 +57,18 @@ def test_get_allowed_tables_schema_wildcard(tmp_path):
     guard = make_guard(tmp_path)
     result = guard.get_allowed_tables(
         ["reader_schema"],
-        ["db_analysis", "db_itzamna"],
-        "db_analysis",
+        ["db_demo", "db_demo2"],
+        "db_demo",
         all_tables=[
-            "db_analysis.pbi_centers_monthly",
-            "db_analysis.pbi_doctors_monthly",
-            "db_itzamna.c2t_queue_analysis",
+            "db_demo.demo_centers_monthly",
+            "db_demo.demo_doctors_monthly",
+            "db_demo2.demo_queue_analysis",
         ],
     )
 
-    assert "db_analysis.pbi_centers_monthly" in result
-    assert "db_analysis.pbi_doctors_monthly" in result
-    assert "db_itzamna.c2t_queue_analysis" not in result
+    assert "db_demo.demo_centers_monthly" in result
+    assert "db_demo.demo_doctors_monthly" in result
+    assert "db_demo2.demo_queue_analysis" not in result
 
 
 def test_get_allowed_tables_schema_wildcard_without_all_tables(tmp_path):
@@ -76,11 +76,11 @@ def test_get_allowed_tables_schema_wildcard_without_all_tables(tmp_path):
     guard = make_guard(tmp_path)
     result = guard.get_allowed_tables(
         ["reader_schema"],
-        ["db_analysis", "db_itzamna"],
-        "db_analysis",
+        ["db_demo", "db_demo2"],
+        "db_demo",
     )
 
-    assert result == {"db_analysis.*"}
+    assert result == {"db_demo.*"}
 
 
 # ---------------------------------------------------------------------------

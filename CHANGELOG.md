@@ -2,7 +2,95 @@
 
 ## 2026-12-23
 
+### Добавлено
+- **Универсальный слой ограничений доступа к данным** (`app/core/restrictions_config.py`,
+  `app/core/restrictions_registry.py`, `app/core/restrictions_guard.py`,
+  `app/core/engine.py`, `app/core/user_manager.py`, `app/main.py`,
+  `config/restrictions.yaml.example`): ортогональный ролям механизм —
+  ограничения действуют для **всех** пользователей, включая админов; поля
+  ограничений (колонки БД), их описания и допустимые значения описаны в
+  локальном конфиге `config/restrictions.yaml` (шаблон `restrictions.yaml.example`
+  отслеживается git'ом, рабочий файл — в `.gitignore`), код и промпты не
+  знают конкретных полей. Scope пользователя — `meta.restrictions`
+  `{поле: [значения]}` в `users.yaml` (пусто/нет = полный доступ);
+  `user_manager.approve_user(restrictions=)` (None не трогает, пустой dict
+  снимает), `set_user_restrictions`, `get_restriction_scope`. Реестр
+  (`restrictions_registry.py`) проверяет наличие колонок через
+  `information_schema` (кэш + полный рефреш + точечные запросы, `None` при
+  недоступности БД — fail-closed); гард (`restrictions_guard.py`) встраивает
+  фильтр в SQL через AST sqlglot: подзапрос `(SELECT * FROM tbl WHERE col IN
+  (...) AND ...) AS alias` на каждую таблицу со scope-колонками, покрывает
+  JOIN/CTE/UNION/подзапросы, shadowing CTE и `exclude_tables` из конфига.
+  Единая точка `_apply_restrictions_filter` в engine — **оба** пути SQL
+  (LLM-ветка и ручной `/sql`) после auto-LIMIT до выполнения; при ошибке
+  запрос блокируется (fail-closed), блок scope добавляется в системный
+  промпт. При старте (`main.py::_warmup_restrictions`) — прогрев реестра и
+  startup-lint scope пользователей с конфигом (WARNING о расхождениях).
+  Тесты: `tests/test_restrictions_config.py`, `tests/test_restrictions_registry.py`,
+  `tests/test_restrictions_guard.py`, `tests/test_engine_restrictions.py`,
+  обновлён `tests/test_user_manager.py`.
+
+### Добавлено
+- **UI ограничений данных в Telegram-адаптере**
+  (`app/interfaces/telegram_adapter.py`): шаг «🔒 Ограничения данных» в
+  мастере одобрения заявки (`arole_restrictions` + вложенные `arole_r_*`:
+  обзор полей с описаниями из конфига, выбор значений с пагинацией, сброс);
+  `approve_user` получает `restrictions=` только после прохождения шага.
+  Админ-панель `/users`: строка текущих ограничений в карточке и кнопка
+  «Ограничения данных» (`adm_user_res_*`/`adm_res_*` — общий обработчик
+  `_handle_res_choice` с мастером одобрения), сохранение в `users.yaml`.
+  Уведомление админам и подтверждение одобрившему — опциональная строка
+  ограничений (описания из `config/restrictions.yaml`, HTML-экранирование,
+  кап 5 значений). Поля/описания/значения UI берёт только из конфига
+  (`load_restrictions`), в коде не захардкожены; редактирование — только
+  для env-админов. Тесты: `tests/test_telegram_restrictions_ui.py`
+  (37 тестов: мастер одобрения, админ-панель, пагинация, сброс,
+  совместимость FSM-состояний).
+
+### Исправлено
+- **Удаление пользователя в `/users` зацикливалось на подтверждении**
+  (`app/interfaces/telegram_adapter.py`): ветка `adm_user_del_confirm_*`
+  в диспетчере колбэков стояла после общего префикса `adm_user_del_` и
+  была недостижима — подтверждение удаления повторно открывало экран
+  удаления вместо выполнения. Ветка перенесена выше общего префикса.
+
+### Добавлено
+- **`/help` показывает только доступные пользователю команды** (`app/core/engine.py`,
+  `config/help.md`): в help.md ограниченные команды помечены префиксами доступа
+  `[admin]`/`[sql_executor]`/`[env-admin]`; `engine._filter_help_by_access` скрывает
+  такие строки от пользователей без прав (админ видит всё, `sql_executor` — `/sql`
+  без админских команд, обычный пользователь — только публичные), префиксы из
+  выдачи снимаются. Без `user_manager` (отладка) — справка без фильтрации.
+  Тесты: `tests/test_engine_help_access.py` (10 тестов: юнит-фильтр + интеграция
+  `process_message("/help")` на реальном help.md).
+
+### Добавлено
+- **Уведомление админов об одобрении заявки** (`app/interfaces/telegram_adapter.py`):
+  после одобрения заявки с ролями (кнопка «Применить» на экране выбора ролей,
+  `arole_done`) все админы, кроме одобрившего, получают сообщение «кто кого
+  одобрил и с какими ролями» (`_notify_admins_of_approval`; получатели —
+  env-админы из `ADMIN_USERS` и пользователи с ролью `admin` в `users.yaml`;
+  доставка fail-soft — ошибка у одного админа не мешает остальным).
+  Тесты: `tests/test_telegram_approval_notify.py` (9 тестов: получатели,
+  текст с HTML-экранированием, рассылка, интеграция `arole_done`).
+
 ### Изменено
+- **Единая карта доступа к командам `COMMAND_ACCESS`** (`app/core/user_manager.py`,
+  `app/core/engine.py`, `app/interfaces/telegram_adapter.py`, `config/help.md`):
+  права на ограниченные команды собраны в один словарь «команда → кортеж ключей
+  доступа» (OR-семантика — достаточно любого ключа: `admin` — `is_admin`,
+  `env-admin` — `is_env_admin`, остальное — роль из `users.yaml`). Резолвер
+  `command_allowed` используют и фильтр `/help` (`_filter_help_by_access`), и
+  сами хэндлеры команд (`/sql`, `/faq`, `/feedback`, `/errors` — engine;
+  `/users` — telegram-адаптер): разъезд между справкой и реальными проверками
+  исключён. Маркеры `[admin]`/`[sql_executor]`/`[env-admin]` из help.md убраны —
+  файл стал чистым текстом, фильтрация не зависит от оформления файла (одинаково
+  работает и с устаревшими копиями). Выдача команде дополнительной роли —
+  дописать ключ в кортеж; команд, которых нет в карте, — публичные. Fail-closed:
+  без `user_manager` или при неизвестном ключе в карте доступ запрещён.
+  Тесты: `tests/test_user_manager.py` (8 тестов `command_allowed`/карты),
+  `tests/test_engine_help_access.py` (фильтр + интеграция, обновлены под
+  схему без маркеров).
 - **Промпты и не-секретные настройки вынесены в `app/core/settings.py`**
   (`app/core/engine.py`, `app/core/faq_store.py`): системный промпт,
   инструкции сжатия, контекстные инъекции (дата, резюме, память, последние
@@ -21,6 +109,42 @@
   с fallback-константами кода).
 
 ### Исправлено
+- **`/help` показывал недоступные пользователю команды при устаревшем help.md**
+  (`app/core/engine.py`): фильтрация `_filter_help_by_access` зависела только от
+  маркеров `[admin]`/`[sql_executor]`/`[env-admin]` в файле справки — в копиях
+  help.md без маркеров (например, `docker/config/help.md` в контексте
+  развёртывания) ограниченные команды (`/users`, `/sql`, `/faq`, `/feedback`,
+  `/errors`) показывались всем. Фильтрация стала двухуровневой: добавлен
+  авторитетный список ограниченных команд и требуемых прав
+  (`_HELP_COMMAND_ACCESS`, регулярка упоминаний `_HELP_COMMAND_RE` строится из
+  него) — строка, упоминающая ограниченную команду, скрывается у пользователя
+  без прав даже без маркеров; маркеры по-прежнему поддерживаются и снимаются
+  из выдачи. Поведение для help.md с маркерами не изменилось.
+  Тесты: `tests/test_engine_help_access.py` (фильтрация help.md без маркеров:
+  юнит-тесты + интеграция с подменой `_read_help_file`).
+- **Аудит проекта (ошибки, тексты, соглашения):**
+  - `app/core/engine.py`: в индекс меты для оценок 👍/👎 (`_remember_turn_meta`)
+    пишется фактическое имя модели (`current_model_display`), как и в `turns.model`,
+    а не алиас конфигурации; чтение `config/help.md`, `config/relations.yaml`
+    и обращение к `UserManager` в горячем пути вынесены из event loop
+    (`asyncio.to_thread`, sync-API сохранён асинхронными обёртками);
+    комментарий цикла агента приведён к `AGENT_MAX_STEPS`;
+  - `app/interfaces/telegram_adapter.py`: обращения к `UserManager` в async-обработчиках
+    вынесены в `asyncio.to_thread`;
+  - `app/core/uid_gen.py`: в docstring зафиксировано ограничение — пауза при
+    переполнении инкремента вне лока (теоретическая гонка при >10**6 вызовов
+    за 0,01 с); поведение не менялось;
+  - `app/core/sql_complexity.py`: `RecursionError` при `sqlglot.parse_one`
+    превращается в `SQLTooComplex` (fail-closed);
+  - `app/core/user_manager.py`: hot-reload `users.yaml` срабатывает и при откате
+    mtime (`!=` вместо `>`);
+  - `app/core/db_manager.py`: уточнены docstring `get_db_type` и сообщение о
+    неподдерживаемом типе (MariaDB — `type: mysql` + `is_mariadb: true`);
+  - `app/core/technical_filter.py`: удалён неиспользуемый импорт `re`;
+  - `app/core/settings.py`, `app/interfaces/telegram_adapter.py`: исправлены
+    опечатки в комментарии и docstring.
+  Тесты: `tests/test_sql_complexity.py`, `tests/test_feedback_store.py`,
+  `tests/test_user_manager.py`.
 - **Бот «терял» таблицы других схем в ходе диалога** (`app/core/engine.py`): после
   обсуждения темы A таблицы темы B исчезали из промпта модели — при совпадении
   хоть одной таблицы выводились только совпавшие, а детерминированная ветка

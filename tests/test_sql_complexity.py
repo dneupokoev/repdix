@@ -7,7 +7,7 @@ SQLTooComplex ДО выполнения; неразбираемый SQL — то
 
 from __future__ import annotations
 
-dv_file_version = '261030.02'
+dv_file_version = '261223.01'
 
 import pytest
 
@@ -143,6 +143,19 @@ def test_recursion_error_becomes_sql_too_complex(monkeypatch) -> None:
         check_complexity("SELECT 1", dialect="mysql")
 
     assert "вложенность подзапросов" in exc_info.value.reason.lower()
+
+
+def test_recursion_error_during_parse_becomes_sql_too_complex(monkeypatch) -> None:
+    """RecursionError в sqlglot.parse_one → SQLTooComplex (fail-closed)."""
+    def _boom(sql, read=None):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("app.core.sql_complexity.sqlglot.parse_one", _boom)
+
+    with pytest.raises(SQLTooComplex) as exc_info:
+        check_complexity("SELECT 1", dialect="mysql")
+
+    assert "разобрать" in exc_info.value.reason.lower()
 
 
 def test_unsupported_dialect_postgres() -> None:
