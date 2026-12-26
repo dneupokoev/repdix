@@ -1,5 +1,5 @@
 # app/core/rbac_guard.py
-dv_file_version = '261030.05'
+dv_file_version = '261207.01'
 """RBAC-гард: проверка SQL на соответствие ролям пользователя.
 
 Ключевые принципы:
@@ -59,6 +59,7 @@ class RBACGuard:
         roles_config_path: str = "config/roles.yaml",
         technical_columns_getter=None,
     ):
+        """Сохранить путь к roles.yaml и опциональный геттер технических колонок."""
         self.roles_config_path = roles_config_path
         self._config: dict = {}
         self._mtime: float = 0.0

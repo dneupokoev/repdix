@@ -1,5 +1,5 @@
 # app/core/user_manager.py
-dv_file_version = '261030.07'
+dv_file_version = '261207.01'
 """Управление пользователями repdix через config/users.yaml"""
 
 import asyncio
@@ -36,6 +36,7 @@ class UserManager:
     """Управляет пользователями через config/users.yaml с поддержкой Hot-Reload."""
 
     def __init__(self, users_yaml_path: str = "config/users.yaml") -> None:
+        """Инициализация: путь к users.yaml, кэш и список env-админов из ADMIN_USERS."""
         self.users_yaml_path = users_yaml_path
         self._users_cache: dict = {}
         self._users_mtime: float = 0.0
@@ -161,6 +162,7 @@ class UserManager:
 
         # Сортировка: активные — выше, потом по ФИО
         def sort_key(u: dict):
+            """Ключ сортировки: активные выше, затем по ФИО/username/id без учёта регистра."""
             is_active = 0 if u.get("is_active") else 1
             name = str(u.get("full_name") or u.get("username") or u.get("id") or "")
             return (is_active, name.lower())

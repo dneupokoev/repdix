@@ -1,4 +1,5 @@
-dv_file_version = '261030.03'
+# app/core/sql_complexity.py
+dv_file_version = '261207.02'
 """Проверка сложности SQL-запроса ДО выполнения.
 
 Модуль закрывает класс запросов, которые формально безопасны (проходят
@@ -51,6 +52,7 @@ class SQLTooComplex(Exception):
     reason: str
 
     def __init__(self, reason: str) -> None:
+        """Исключение «SQL слишком сложный»; reason — человекочитаемая причина отказа."""
         self.reason = reason
         super().__init__(reason)
 

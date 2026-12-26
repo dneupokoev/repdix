@@ -1,5 +1,5 @@
 # app/core/cache_manager.py
-dv_file_version = '261030.01'
+dv_file_version = '261207.01'
 """Менеджер кэша на Redis (история диалогов, схема БД)."""
 
 import logging
@@ -89,8 +89,14 @@ class CacheManager:
             logger.warning("Redis get error (key=%s): %s", key, e)
             return None
 
-    async def set(self, key: str, value: str, ttl: int = 86400) -> bool:
+    async def set(self, key: str, value: str, ttl: int | None = 86400) -> bool:
         """Сохраняет значение с TTL (по умолчанию 24 часа).
+
+        Args:
+            key: ключ Redis.
+            value: строковое значение.
+            ttl: время жизни в секундах; None — без истечения (для
+                курируемых данных, например FAQ-примеров).
 
         Returns:
             True — сохранено; False — ошибка Redis.
@@ -99,7 +105,10 @@ class CacheManager:
             logger.warning("Redis set: value=None для ключа %s, пропускаем", key)
             return False
         try:
-            await self.client.set(key, value, ex=ttl)
+            if ttl is None:
+                await self.client.set(key, value)
+            else:
+                await self.client.set(key, value, ex=ttl)
             return True
         except Exception as e:
             logger.warning("Redis set error (key=%s): %s", key, e)

@@ -1,5 +1,5 @@
 #!/bin/bash
-# /opt/dix/repdix/docker_build.sh
+# docker/docker_build.sh
 #
 # DOCKER_BUILDKIT=0 — чтобы pip install мог достучаться до github.com
 # (BuildKit игнорирует network: host в build).

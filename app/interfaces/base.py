@@ -1,5 +1,5 @@
 # app/interfaces/base.py
-dv_file_version = '261103.01'
+dv_file_version = '261207.03'
 """Базовые интерфейсы и DTO для адаптеров мессенджеров."""
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -13,11 +13,19 @@ class ChatMessage:
     image_base64 — необязательное изображение в base64 (без data:-префикса).
     Ядро не зависит от мессенджера: адаптер сам скачивает и кодирует файл,
     а engine передаёт его в LLM как image_url (data:image/jpeg;base64,...).
+    platform — источник хода (имя адаптера мессенджера: ``telegram``,
+    ``cli``, ...); по умолчанию ``unknown`` (синтетические сообщения в
+    тестах). Пишется в телеметрию (``turns.platform``).
+    bot_id — инстанс внутри канала: для Telegram это ``@username`` бота
+    (берётся адаптером из ``getMe()`` при старте), для CLI — ``None``.
+    Нужен, когда несколько ботов пишут в общую БД телеметрии.
     """
 
     user_id: str
     chat_id: str
     text: str
+    platform: str = "unknown"
+    bot_id: str | None = None
     status_callback: Optional[Callable[[str], Awaitable[None]]] = None
     image_base64: Optional[str] = None
 

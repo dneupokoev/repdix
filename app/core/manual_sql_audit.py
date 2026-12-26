@@ -1,4 +1,5 @@
-dv_file_version = '261030.06'
+# app/core/manual_sql_audit.py
+dv_file_version = '261207.01'
 """Отдельный аудит ручных SQL-запросов (команда /sql).
 
 Зачем отдельный файл:

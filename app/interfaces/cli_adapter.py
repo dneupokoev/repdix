@@ -1,5 +1,5 @@
 # app/interfaces/cli_adapter.py
-dv_file_version = '261028.10'
+dv_file_version = '261207.02'
 """Консольный адаптер для быстрой отладки ядра repdix"""
 
 import asyncio
@@ -17,6 +17,7 @@ class CLIAdapter(BaseChatInterface):
     """Адаптер CLI: читает ввод из stdin, печатает ответы в stdout."""
 
     def __init__(self, engine: RepdixEngine) -> None:
+        """Инициализация: сохранение движка и user_id (env CLI_USER_ID, по умолчанию 'cli')."""
         self.engine = engine
         # user_id для CLI: по умолчанию "cli", можно переопределить через env.
         # ВАЖНО: если user_id не админ — RBAC заблокирует все таблицы,
@@ -106,6 +107,7 @@ class CLIAdapter(BaseChatInterface):
             user_id=self.user_id,
             chat_id=self.chat_id,
             text=text,
+            platform="cli",
             status_callback=status_callback,
         )
 
@@ -125,6 +127,7 @@ class CLIAdapter(BaseChatInterface):
     # Помощь
     # ------------------------------------------------------------------
     def _print_help(self) -> None:
+        """Напечатать в stdout справку по CLI-командам."""
         print(
             "CLI-команды:\n"
             "  :help   — эта справка\n"

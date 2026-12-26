@@ -1,5 +1,5 @@
 # app/main.py
-dv_file_version = '261103.02'
+dv_file_version = '261207.02'
 """Точка входа repdix: выбор адаптера и запуск event loop"""
 
 import asyncio
@@ -237,6 +237,11 @@ async def main() -> None:
     # просроченные сессии живут до рестарта).
     engine.sessions.start_cleanup_task()
 
+    # Внутренняя телеметрия ходов (MySQL, схема db_repdix, env DB_REPDIX_*).
+    # Fail-soft: при ошибке подключения/создания схемы бот работает без
+    # телеметрии (WARNING в логе).
+    await engine.telemetry.start()
+
     # --- Адаптер ---
     adapter = _build_adapter(engine)
     logger.info(
@@ -300,6 +305,14 @@ async def _shutdown(engine: RepdixEngine, adapter) -> None:
             await adapter.close()
         except Exception as e:
             logger.warning("Ошибка закрытия адаптера: %s", e)
+
+    # 6. Останавливаем телеметрию (сбрасываем очередь записей и закрываем
+    #    пул MySQL) — последней, чтобы к моменту close() все ходы уже
+    #    записаны.
+    try:
+        await engine.telemetry.close()
+    except Exception as e:
+        logger.warning("Ошибка закрытия телеметрии: %s", e)
 
     logger.info(
         "REPDIX STOP | version=%s | stopped_at=%s",

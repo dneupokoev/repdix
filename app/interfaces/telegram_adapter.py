@@ -1,6 +1,10 @@
 # app/interfaces/telegram_adapter.py
-dv_file_version = '261103.04'
-"""Telegram-адаптер на aiogram 3"""
+dv_file_version = '261207.08'
+"""Telegram-адаптер на aiogram 3
+
+Оценка ответов (кнопки 👍/👎 под итоговым анализом): callback'и rate_*/
+fb_comment_*, FSM-ввод комментария (FeedbackState), перерисовка клавиатуры
+после оценки; отчёт админу — /feedback (роутинг в engine)."""
 
 import asyncio
 import base64
@@ -70,6 +74,8 @@ def sanitize_telegram_html(text: str) -> str:
     placeholders: list[str] = []
 
     def _keep(match: re.Match[str]) -> str:
+        """Обработчик re.sub: пропускает разрешённые HTML-теги как есть,
+        остальные оставляет в тексте (будут экранированы позже)."""
         raw = match.group(0)
         name = match.group(1).lower()
         if name not in _SAFE_TAGS:
@@ -251,7 +257,7 @@ def _split_long_text(text: str, max_length: int = MAX_MESSAGE_LENGTH) -> list[st
 SERVICE_COMMANDS = {
     "/start", "/help", "/stop", "/history", "/compact",
     "/tokens", "/clear", "/settings", "/db", "/model",
-    "/models", "/sql",
+    "/models", "/sql", "/faq", "/feedback",
     "/remember", "/memory", "/forget", "/reset",
 }
 
@@ -300,20 +306,60 @@ class MemoryState(StatesGroup):
     adding = State()
 
 
+class FeedbackState(StatesGroup):
+    """FSM-состояние ввода комментария к оценке ответа (после 👍/👎)."""
+
+    commenting = State()
+
+
+def _feedback_done_markup(turn_uid: int, user_id: str) -> dict:
+    """Клавиатура после оценки: «✅ Оценено» (no-op) + «💬 Комментарий».
+
+    Заменяет клавиатуру «👍 / 👎» через edit_reply_markup. Во «✅ Оценено»
+    зашит user_id автора оценки — хэндлер-заглушка (rated_*) не даёт
+    нажатию висеть без ответа Telegram.
+
+    Args:
+        turn_uid: uid оценённого хода (18-значный bigint).
+        user_id: ID автора оценки.
+
+    Returns:
+        dict-клавиатура Telegram.
+    """
+    return {"inline_keyboard": [[
+        {"text": "✅ Оценено", "callback_data": f"rated_{user_id}_{turn_uid}"},
+        {
+            "text": "💬 Комментарий",
+            "callback_data": f"fb_comment_{user_id}_{turn_uid}",
+        },
+    ]]}
+
+
 class TelegramAdapter(BaseChatInterface):
     """Адаптер Telegram на базе aiogram 3."""
 
     def __init__(self, engine: RepdixEngine) -> None:
+        """Инициализация адаптера: Bot, Dispatcher, UserManager, лимиты
+        троттлинга статусов и приёма изображений."""
         self.engine = engine
         self.bot = Bot(token=os.environ["TELEGRAM_TOKEN"])
         self.dp = Dispatcher()
         self.user_manager = engine.user_manager
+        # Идентичность бота (@username из getMe()): проставляется в
+        # ChatMessage.bot_id и пишется в телеметрию (turns.bot_id) — при
+        # нескольких ботах на общей БД ходы атрибутируются конкретному боту.
+        # Заполняется в start() (см. _ensure_bot_identity); до успеха None.
+        self.bot_username: str | None = None
+        # Моотоническая метка последней попытки getMe (ограничитель
+        # повторных попыток при временном сбое сети).
+        self._bot_identity_retry_at: float = 0.0
 
         # Троттлинг промежуточных статусов Chain of Thought: не чаще, чем
-        # раз в STATUS_MIN_INTERVAL_SEC секунд на пользователя.
+        # раз в STATUS_MIN_INTERVAL_SEC секунд на пользователя. Дефолт 10 —
+        # как в README 5.2 (ранее в коде стояло 19 без объяснения).
         self._last_status_sent_at: dict[str, float] = {}
         self._status_min_interval_sec: float = float(
-            os.environ.get("STATUS_MIN_INTERVAL_SEC") or "19"
+            os.environ.get("STATUS_MIN_INTERVAL_SEC") or "10"
         )
 
         # Лимит размера принимаемого изображения (байты). Telegram отдаёт
@@ -393,8 +439,35 @@ class TelegramAdapter(BaseChatInterface):
     # ------------------------------------------------------------------
     # Запуск
     # ------------------------------------------------------------------
+    async def _ensure_bot_identity(self) -> None:
+        """Получает @username бота для телеметрии (turns.bot_id).
+
+        Вызывается при start() и перед обработкой каждого сообщения, пока
+        идентичность не получена. При ошибке (временный сбой сети/DNS)
+        повторяется не чаще раза в 60 секунд; до успеха bot_id остаётся
+        NULL — ходы не теряются, лишь не атрибутируются боту.
+        """
+        if self.bot_username is not None:
+            return
+        now = time.monotonic()
+        if now - self._bot_identity_retry_at < 60.0:
+            return
+        self._bot_identity_retry_at = now
+        try:
+            me = await self.bot.get_me()
+            self.bot_username = me.username
+            logger.info("Telegram bot identity: @%s", self.bot_username)
+        except Exception as e:
+            logger.warning(
+                "getMe не удался — bot_id в телеметрии пока NULL: %s", e
+            )
+
     async def start(self) -> None:
         """Регистрация хэндлеров и запуск polling."""
+
+        # Идентичность бота для телеметрии (turns.bot_id); при сбое —
+        # повтор на следующих сообщениях (см. _ensure_bot_identity).
+        await self._ensure_bot_identity()
 
         # Меню команд: базовое всем, расширенное env-админам
         await self._refresh_admin_commands()
@@ -447,6 +520,14 @@ class TelegramAdapter(BaseChatInterface):
             F.data.startswith("mem_"),
         )
 
+        # --- Callback: оценка ответов (rate_* / rated_* / fb_comment_*) ---
+        self.dp.callback_query.register(
+            self.handle_feedback_callback,
+            F.data.startswith("rate_")
+            | F.data.startswith("rated_")
+            | F.data.startswith("fb_comment_"),
+        )
+
         # --- FSM-регистрация ---
         self.dp.message.register(self.process_name, RegistrationState.waiting_for_name)
         self.dp.message.register(self.process_department, RegistrationState.waiting_for_department)
@@ -455,6 +536,11 @@ class TelegramAdapter(BaseChatInterface):
         # --- FSM-память (ввод нового / изменённого факта) ---
         self.dp.message.register(self.process_memory_edit, MemoryState.editing)
         self.dp.message.register(self.process_memory_add, MemoryState.adding)
+
+        # --- FSM-комментарий к оценке ответа ---
+        self.dp.message.register(
+            self.process_feedback_comment, FeedbackState.commenting,
+        )
 
         # --- Изображения (ДО handle_non_text: у него фильтр ~F.text) ---
         self.dp.message.register(self.handle_photo, F.photo)
@@ -511,8 +597,19 @@ class TelegramAdapter(BaseChatInterface):
     # ------------------------------------------------------------------
     # /stop
     # ------------------------------------------------------------------
-    async def handle_stop(self, message: types.Message) -> None:
+    async def handle_stop(self, message: types.Message,
+                          state: FSMContext) -> None:
+        """Отмена текущей задачи анализа пользователя командой /stop.
+
+        Дополнительно отменяет FSM-ввод комментария к оценке: /stop
+        зарегистрирован раньше FSM-хэндлеров, но без сброса состояния
+        следующий текст пользователя был бы принят за комментарий.
+        """
         user_id = str(message.from_user.id)
+        current_state = await state.get_state()
+        if current_state == FeedbackState.commenting.state:
+            await state.clear()
+            await message.answer("💬 Ввод комментария отменён.")
         session_state = self.engine.sessions.peek(user_id)
 
         if session_state is None:
@@ -529,6 +626,7 @@ class TelegramAdapter(BaseChatInterface):
     # FSM-регистрация
     # ------------------------------------------------------------------
     async def process_name(self, message: types.Message, state: FSMContext) -> None:
+        """FSM-шаг регистрации: приём ФИО (минимум два слова), переход к отделу."""
         name = (message.text or "").strip()
         if len(name.split()) < 2:
             await message.answer("⚠️ Пожалуйста, укажите вашу настоящую Фамилию и Имя (например: Иванов Иван).")
@@ -538,6 +636,7 @@ class TelegramAdapter(BaseChatInterface):
         await state.set_state(RegistrationState.waiting_for_department)
 
     async def process_department(self, message: types.Message, state: FSMContext) -> None:
+        """FSM-шаг регистрации: приём отдела/должности, переход к цели."""
         dep = (message.text or "").strip()
         if len(dep) < 2:
             await message.answer("⚠️ Пожалуйста, укажите ваш отдел (например: Отдел продаж).")
@@ -550,6 +649,8 @@ class TelegramAdapter(BaseChatInterface):
         await state.set_state(RegistrationState.waiting_for_purpose)
 
     async def process_purpose(self, message: types.Message, state: FSMContext) -> None:
+        """FSM-шаг регистрации: приём цели доступа (минимум 5 символов),
+        создание заявки на рассмотрение."""
         purpose = (message.text or "").strip()
         if len(purpose) < 5:
             await message.answer("⚠️ Пожалуйста, опишите цель подробнее (минимум 5 символов).")
@@ -1051,6 +1152,7 @@ class TelegramAdapter(BaseChatInterface):
     # Fallback для устаревших arole_*
     # ------------------------------------------------------------------
     async def handle_role_stale(self, callback: types.CallbackQuery) -> None:
+        """Fallback для устаревших callback'ов выбора ролей: сессия истекла."""
         await callback.answer(
             "Сессия выбора ролей истекла. Откройте заявку заново.",
             show_alert=True,
@@ -1095,6 +1197,7 @@ class TelegramAdapter(BaseChatInterface):
         message: types.Message | None = None,
         callback: types.CallbackQuery | None = None,
     ) -> None:
+        """Показать/обновить пагинированный список пользователей (админ-панель)."""
         users, total = self.user_manager.list_users_paginated(page, USERS_PER_PAGE)
         total_pages = max(1, (total + USERS_PER_PAGE - 1) // USERS_PER_PAGE)
 
@@ -1116,6 +1219,7 @@ class TelegramAdapter(BaseChatInterface):
     def _render_users_list(
         self, users: list[dict], total: int, page: int, total_pages: int,
     ) -> str:
+        """Собрать HTML-текст списка пользователей с учётом пагинации."""
         lines = [f"📋 <b>Управление пользователями</b> (всего: {total})\n"]
         if not users:
             lines.append("Пользователей пока нет.")
@@ -1140,6 +1244,7 @@ class TelegramAdapter(BaseChatInterface):
     def _build_users_keyboard(
         self, users: list[dict], page: int, total_pages: int,
     ) -> InlineKeyboardMarkup:
+        """Построить Inline-клавиатуру списка пользователей (карточки + пагинация)."""
         rows: list[list[InlineKeyboardButton]] = []
 
         current_row: list[InlineKeyboardButton] = []
@@ -1183,6 +1288,7 @@ class TelegramAdapter(BaseChatInterface):
         message: types.Message | None = None,
         callback: types.CallbackQuery | None = None,
     ) -> None:
+        """Открыть карточку пользователя: данные и клавиатура действий."""
         uid = str(user_data.get("id", ""))
         if not uid:
             return
@@ -1203,6 +1309,7 @@ class TelegramAdapter(BaseChatInterface):
             await message.answer(text, parse_mode="HTML", reply_markup=kb)
 
     def _render_user_card(self, u: dict) -> str:
+        """Собрать HTML-текст карточки пользователя."""
         uid = html.escape(str(u.get("id", "—")))
         full_name = html.escape(str(u.get("full_name") or "—"))
         tg_name = u.get("telegram_name")
@@ -1226,6 +1333,7 @@ class TelegramAdapter(BaseChatInterface):
         )
 
     def _build_user_card_keyboard(self, u: dict) -> InlineKeyboardMarkup:
+        """Построить клавиатуру действий карточки (роли, активность, reset)."""
         uid = str(u.get("id", ""))
         is_active = bool(u.get("is_active"))
         is_env_admin = self.user_manager.is_env_admin(uid)
@@ -1262,6 +1370,7 @@ class TelegramAdapter(BaseChatInterface):
         edit: bool,
         callback: types.CallbackQuery,
     ) -> None:
+        """Открыть редактор ролей существующего пользователя."""
         uid = str(user_data.get("id", ""))
         roles = self._load_roles()
         if not roles:
@@ -1589,6 +1698,7 @@ class TelegramAdapter(BaseChatInterface):
     # Удаление (reset из модерации)
     # ------------------------------------------------------------------
     async def _delete_user(self, user_id: str) -> None:
+        """Удалить пользователя из users.yaml (команда reset из модерации)."""
         try:
             ok = await self.user_manager.delete_user(user_id)
             if ok:
@@ -1773,9 +1883,141 @@ class TelegramAdapter(BaseChatInterface):
         await self._send_memory_screen(message, user_id)
 
     # ------------------------------------------------------------------
+    # Оценка ответов (кнопки 👍/👎 под итоговым анализом)
+    # ------------------------------------------------------------------
+    async def handle_feedback_callback(self, callback: types.CallbackQuery,
+                                        state: FSMContext) -> None:
+        """Обработка кнопок оценки ответа (rate_*/rated_*/fb_comment_*).
+
+        Форматы callback_data (turn_uid — 18-значный bigint из uid_gen):
+        - ``rate_{user_id}_{turn_uid}_{up|down}`` — оценка хода (хранится
+          от имени нажавшего, callback.from_user.id; встроенный user_id —
+          быстрый фильтр «автор вопроса» для групповых чатов, финальная
+          проверка владельца — в engine.rate_turn по мете хода);
+        - ``rated_{user_id}_{turn_uid}`` — кнопка «✅ Оценено» (no-op,
+          чтобы нажатие не висело без ответа Telegram);
+        - ``fb_comment_{user_id}_{turn_uid}`` — «💬 Комментарий»: переход
+          в FSM-ввод комментария.
+
+        После успешной оценки клавиатура сообщения заменяется на
+        «✅ Оценено» + «💬 Комментарий» (edit_reply_markup).
+        """
+        if not callback.from_user:
+            await callback.answer(
+                "Ошибка: не удалось определить пользователя.",
+                show_alert=True,
+            )
+            return
+        user_id = str(callback.from_user.id)
+        parts = (callback.data or "").split("_")
+
+        # «✅ Оценено» — заглушка: только гасим spinner кнопки.
+        if parts and parts[0] == "rated":
+            await callback.answer()
+            return
+
+        if len(parts) == 4 and parts[0] == "fb" and parts[1] == "comment":
+            if parts[2] != user_id:
+                await callback.answer(
+                    "Комментарий доступен автору оценки.", show_alert=True,
+                )
+                return
+            if not parts[3].isdigit():
+                logger.warning(
+                    "Некорректный callback комментария: %r", callback.data,
+                )
+                await callback.answer()
+                return
+            await state.set_state(FeedbackState.commenting)
+            await state.update_data(feedback_turn_uid=int(parts[3]))
+            await callback.answer()
+            if callback.message:
+                await callback.message.answer(
+                    "💬 Напишите комментарий к оценке — что устроило или "
+                    "не устроило в ответе.\n"
+                    "Отмена: /stop или любая команда.",
+                )
+            return
+
+        if len(parts) == 4 and parts[0] == "rate":
+            embedded_user, turn_uid_raw, rating = parts[1], parts[2], parts[3]
+            if embedded_user != user_id:
+                await callback.answer(
+                    "Оценить ответ может только автор вопроса.",
+                    show_alert=True,
+                )
+                return
+            if not turn_uid_raw.isdigit():
+                logger.warning(
+                    "Некорректный callback оценки: %r", callback.data,
+                )
+                await callback.answer()
+                return
+            turn_uid = int(turn_uid_raw)
+            chat_id = (
+                str(callback.message.chat.id) if callback.message else user_id
+            )
+            ok, reply = await self.engine.rate_turn(
+                user_id, chat_id, turn_uid, rating,
+            )
+            if ok and callback.message:
+                markup = self._to_markup(_feedback_done_markup(
+                    turn_uid, user_id,
+                ))
+                try:
+                    await callback.message.edit_reply_markup(reply_markup=markup)
+                except TelegramBadRequest as e:
+                    # Клавиатура уже изменена/сообщение удалено — оценка
+                    # сохранена, косметика не критична.
+                    logger.warning(
+                        "Не удалось обновить клавиатуру оценки: %s", e,
+                    )
+            await callback.answer(
+                reply, show_alert=not ok,
+            )
+            return
+
+        await callback.answer()
+
+    async def process_feedback_comment(self, message: types.Message,
+                                        state: FSMContext) -> None:
+        """FSM: пользователь вводит комментарий к своей оценке ответа."""
+        text = (message.text or "").strip()
+
+        # Команда вместо комментария — отменяем ввод и отдаём её роутеру.
+        if text.startswith("/"):
+            await state.clear()
+            await self.handle_message(message, state)
+            return
+
+        if not text:
+            await message.answer(
+                "⚠️ Комментарий не может быть пустым. "
+                "Отправьте /stop для отмены ввода.",
+            )
+            return
+
+        data = await state.get_data()
+        turn_uid = data.get("feedback_turn_uid")
+        if not isinstance(turn_uid, int) or turn_uid <= 0:
+            await state.clear()
+            await message.answer(
+                "Сессия ввода комментария истекла — поставьте оценку заново.",
+            )
+            return
+
+        user_id = str(message.from_user.id)
+        ok, reply = await self.engine.save_feedback_comment(
+            user_id, turn_uid, text,
+        )
+        await state.clear()
+        await message.answer(("💬 " if ok else "⚠️ ") + reply)
+
+    # ------------------------------------------------------------------
     # Не-текстовые сообщения
     # ------------------------------------------------------------------
     async def handle_non_text(self, message: types.Message) -> None:
+        """Ответ на не-текстовое сообщение (кроме фото): бот понимает только текст."""
         await message.answer("⚠️ Я понимаю только текстовые сообщения. Напишите вопрос словами.")
 
     # ------------------------------------------------------------------
@@ -1823,6 +2065,7 @@ class TelegramAdapter(BaseChatInterface):
             return
 
         async def send_status(status_text: str) -> None:
+            """Промежуточный статус CoT с троттлингом STATUS_MIN_INTERVAL_SEC."""
             now = time.monotonic()
             last = self._last_status_sent_at.get(user_id, 0.0)
             if now - last < self._status_min_interval_sec:
@@ -1842,10 +2085,13 @@ class TelegramAdapter(BaseChatInterface):
                 except Exception as e2:
                     logger.warning("Failed to send status: %s", e2)
 
+        await self._ensure_bot_identity()
         msg = ChatMessage(
             user_id=user_id,
             chat_id=str(message.chat.id),
             text=caption or "Проанализируй это изображение.",
+            platform="telegram",
+            bot_id=self.bot_username,
             image_base64=image_base64,
             status_callback=send_status,
         )
@@ -1853,6 +2099,7 @@ class TelegramAdapter(BaseChatInterface):
         session_state = self.engine.sessions.get(user_id)
 
         async def run_and_reply() -> None:
+            """Фоновая задача: обработка сообщения движком и отправка результата."""
             try:
                 result: ChatResponse = await self.engine.process_message(msg)
                 await self._send_long_message(
@@ -1903,6 +2150,7 @@ class TelegramAdapter(BaseChatInterface):
                 return
 
         async def send_status(status_text: str):
+            """Промежуточный статус CoT с троттлингом STATUS_MIN_INTERVAL_SEC."""
             now = time.monotonic()
             last = self._last_status_sent_at.get(user_id, 0.0)
             if now - last < self._status_min_interval_sec:
@@ -1927,16 +2175,20 @@ class TelegramAdapter(BaseChatInterface):
                 except Exception as e2:
                     logger.warning("Failed to send status: %s", e2)
 
+        await self._ensure_bot_identity()
         msg = ChatMessage(
             user_id=user_id,
             chat_id=str(message.chat.id),
             text=text,
+            platform="telegram",
+            bot_id=self.bot_username,
             status_callback=send_status,
         )
 
         session_state = self.engine.sessions.get(user_id)
 
         async def run_and_reply():
+            """Фоновая задача: обработка фото движком и отправка результата."""
             try:
                 result: ChatResponse = await self.engine.process_message(msg)
                 await self._send_long_message(
@@ -1989,6 +2241,7 @@ class TelegramAdapter(BaseChatInterface):
 
     async def _send_long_message(self, message: types.Message, text: str,
                                   reply_markup=None) -> None:
+        """Отправить длинный текст частями; reply_markup — только на последней."""
         parts = _split_long_text(text, MAX_MESSAGE_LENGTH)
 
         for i, part in enumerate(parts):
@@ -2004,6 +2257,7 @@ class TelegramAdapter(BaseChatInterface):
     # Публичные методы (интерфейс BaseChatInterface)
     # ------------------------------------------------------------------
     async def send_message(self, chat_id: str, text: str) -> None:
+        """Отправка текста в чат (BaseChatInterface); при отказе HTML — повтор без parse_mode."""
         safe_text = sanitize_telegram_html(text)
         try:
             await self.bot.send_message(
@@ -2016,10 +2270,12 @@ class TelegramAdapter(BaseChatInterface):
             )
 
     async def send_image(self, chat_id: str, image_path: str) -> None:
+        """Отправка изображения по пути в чат (BaseChatInterface)."""
         await self.bot.send_photo(
             chat_id=int(chat_id),
             photo=FSInputFile(image_path),
         )
 
     async def close(self) -> None:
+        """Закрытие Telegram-сессии (graceful shutdown)."""
         await self.bot.session.close()

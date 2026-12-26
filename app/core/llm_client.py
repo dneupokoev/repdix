@@ -1,5 +1,5 @@
 # app/core/llm_client.py
-dv_file_version = '261030.02'
+dv_file_version = '261207.02'
 """Клиент для работы с LLM через OpenAI-совместимый API."""
 
 import asyncio
@@ -35,13 +35,18 @@ class LLMClient:
         self.default_model = default_model
         self.config: dict = {}
         self.clients: dict[str, AsyncOpenAI] = {}
-        # Метаданные клиентов: чтобы при hot-reload пересоздавать только
-        # те, у которых изменились base_url/api_key/temperature.
+        # Метаданные клиентов: при hot-reload пересоздаём только клиентов, у
+        # которых изменились base_url/api_key. temperature в сравнение не
+        # входит — читается при каждом chat() и не требует пересоздания.
         self._clients_meta: dict[str, dict] = {}
         # Клиенты, которые не удалось закрыть сразу (не было event loop
         # в момент пересоздания). Закрываются в close().
         self._orphaned_clients: list[AsyncOpenAI] = []
         self._context_lengths: dict[str, int] = {}
+        # Соответствие алиасов конфигурации (ключи models.yaml) → фактические
+        # имена моделей, отправляемые в API (model_name). Нужно телеметрии,
+        # чтобы в turns.model писалось, какая именно модель использована.
+        self._model_display_names: dict[str, str] = {}
         self._mtime: float = 0.0
         self.load_config()
 
@@ -83,6 +88,7 @@ class LLMClient:
 
         # Обновляем context_length и подставляем ${VAR}
         new_context_lengths: dict[str, int] = {}
+        new_display_names: dict[str, str] = {}
         for model_name, model_conf in models.items():
             if not isinstance(model_conf, dict):
                 logger.warning("Конфиг модели %s не словарь, пропускаем", model_name)
@@ -105,8 +111,13 @@ class LLMClient:
             except (TypeError, ValueError):
                 ctx_len = _DEFAULT_CONTEXT_LENGTH
             new_context_lengths[model_name] = ctx_len
+            # Фактическое имя модели, отправляемое в API (model_name из
+            # конфигурации; если не задан — сам алиас).
+            new_display_names[model_name] = str(
+                model_conf.get('model_name') or model_name)
 
         self._context_lengths = new_context_lengths
+        self._model_display_names = new_display_names
 
         # Обновляем mtime только при успехе
         try:
@@ -155,6 +166,18 @@ class LLMClient:
         self.load_config()
         name = model_name or self.default_model
         return self._context_lengths.get(name, _DEFAULT_CONTEXT_LENGTH)
+
+    def get_model_display(self, alias: str) -> str:
+        """Возвращает отображаемое имя модели для алиаса конфигурации.
+
+        Отображаемое имя — фактическое имя модели, отправляемое в API
+        (``model_name`` в config/models.yaml). Используется телеметрией,
+        чтобы в ``turns.model`` писалось, какая именно модель была
+        использована, а не алиас конфигурации. Если модель неизвестна
+        или ``model_name`` не задан, возвращается сам алиас.
+        """
+        self.load_config()  # hot-reload
+        return self._model_display_names.get(alias, alias)
 
     def _get_model_conf(self, name: str) -> dict:
         """Возвращает конфиг модели или пустой dict, если её нет."""

@@ -1,8 +1,12 @@
 # app/core/engine.py
-dv_file_version = '261103.06'
-"""Ядро repdix: диспетчер сообщений, не зависящий от мессенджера."""
+dv_file_version = '261207.19'
+"""Ядро repdix: диспетчер сообщений, не зависящий от мессенджера.
 
-import asyncio
+Оценки ответов (кнопки 👍/👎 под итоговым анализом): хранение —
+app/core/feedback_store.py (MySQL db_repdix.turn_feedback), отчёт
+админу — /feedback [дней].
+"""
+
 import hashlib
 import html
 import json
@@ -10,7 +14,7 @@ import logging
 import os
 import re
 import time
-import uuid
+from collections import OrderedDict
 from datetime import datetime
 
 import sqlglot
@@ -18,7 +22,34 @@ import yaml
 from sqlglot import exp
 
 from app.core.session import SessionState, SessionStore
+from app.core.telemetry import TelemetryStore
+from app.core.faq_journal import ACTION_APPROVE, log_faq_action
+from app.core.faq_report import (
+    NORMALIZATION_VERSION,
+    build_report,
+    fetch_action_counts,
+    fetch_question_rows,
+    normalize_question,
+    parse_turn_sqls,
+    question_norm_key,
+    rank_groups,
+)
+from app.core.faq_store import (
+    find_similar_faq,
+    load_faq_entries,
+    make_faq_entry,
+    save_faq_entries,
+)
+from app.core.feedback_store import (
+    VALID_RATINGS,
+    build_feedback_report,
+    fetch_feedback_report,
+    fetch_turn_meta,
+    save_comment,
+    save_rating,
+)
 from app.core.technical_filter import is_technical, is_technical_qualified
+from app.core.uid_gen import uid_gen
 from app.core.validator import log_violation, strip_sql_comments, validate_sql
 from app.core.rbac_guard import RBACGuard
 from app.core.sql_complexity import SQLTooComplex, check_complexity
@@ -35,6 +66,17 @@ audit_logger = logging.getLogger("audit")
 TIME_MARKERS = ["когда", "дата", "время", "последние", "последняя", "свежие", "newest", "latest"]
 
 STRUCTURE_MARKERS = ["описание", "поля", "структура", "метаданные"]
+
+# FAQ-примеры (MySQL faq_examples): TTL кэша в памяти процесса — чтобы не
+# ходили в БД на каждое сообщение; инъекция в промпт — не более
+# _FAQ_INJECT_LIMIT самых похожих примеров.
+_FAQ_CACHE_TTL = 60.0
+_FAQ_INJECT_LIMIT = 3
+
+# Оценки ответов: кап индекса меты последних ходов в памяти процесса
+# (OrderedDict, вытеснение старейших). 500 ходов — с запасом на несколько
+# активных диалогов; память не растёт бесконечно.
+_TURN_META_LIMIT = 500
 
 # Служебные токены, которые не должны считаться упоминанием таблицы
 # (иначе "покажи data" подтянет случайную таблицу с таким фрагментом).
@@ -234,6 +276,7 @@ class RepdixEngine:
 
     def __init__(self, db_manager=None, llm_client=None, cache_manager=None,
                  default_db: str | None = None, user_manager=None) -> None:
+        """Сохранить зависимости движка; состояние сессий создаётся лениво."""
         self.db_manager = db_manager
         self.llm_client = llm_client
         self.cache_manager = cache_manager
@@ -245,9 +288,13 @@ class RepdixEngine:
         # фильтрацией результата в _format_sql_result().
         self.rbac = RBACGuard(technical_columns_getter=None)
         self.sessions = SessionStore(default_db=default_db)
-        self.max_history = 10
+        # Внутренняя телеметрия ходов в MySQL (схема db_repdix); запуск —
+        # main.py (await engine.telemetry.start()), закрытие — _shutdown().
+        self.telemetry = TelemetryStore()
+        # MAX_HISTORY: кап истории диалога (сообщений). Минимум 2: история
+        # обрезается хвостом, пара user/assistant должна сохраняться.
+        self.max_history = self._env_int("MAX_HISTORY", 10, minimum=2)
         self.tool_model = "tool_calling_model"
-        self.show_model_in_response = os.environ.get("SHOW_MODEL_IN_RESPONSE", "false").lower() == "true"
         self.max_rows_in_response = int(os.environ.get("MAX_ROWS_IN_RESPONSE") or "100")
         self.max_message_length = int(os.environ.get("MAX_MESSAGE_LENGTH") or "4000")
         # AGENT_MAX_STEPS: лимит шагов агентского цикла (README, .env).
@@ -271,10 +318,48 @@ class RepdixEngine:
         # Ключ: (db_name, schema or "", table_name). Инвалидация не нужна —
         # схема меняется редко, а кэш живёт в памяти процесса.
         self._text_columns_cache: dict[tuple[str, str, str], set[str]] = {}
+        # FAQ-примеры (MySQL faq_examples): группы последнего отчёта /faq —
+        # для /faq approve <N> по номеру группы; кэш записей с TTL, чтобы
+        # не читать БД на каждое сообщение.
+        self._last_faq_groups: list[dict] = []
+        self._last_faq_days: int = 30
+        self._faq_cache_at: float = 0.0
+        self._faq_cache_entries: list[dict] = []
+        # Оценки ответов (кнопки 👍/👎): индекс последних ходов
+        # (turn_uid -> {"user_id", "model", "question_preview"}) — для
+        # проверки владельца оценки и подстановки дублей меты в строку
+        # turn_feedback без похода в телеметрию (очередь log_turn может
+        # отставать от ответа пользователя). Ограничен _TURN_META_LIMIT.
+        self._turn_meta_index: OrderedDict[int, dict] = OrderedDict()
 
     # ---------- Динамическая схема: настройки ----------
     # Сколько последних сообщений истории учитывать при поиске таблиц
     _SCHEMA_HISTORY_MESSAGES = 4
+
+    # ---------- Оценка контекста ----------
+    # Единая оценка «символы -> токены»: используется и гейтом порогов
+    # 60/80% в process_message, и командой /tokens (раньше считали
+    # по-разному: //3 и //4 — пользователь видел в /tokens одно число,
+    # а сжатие срабатывало по другому).
+    _CHARS_PER_TOKEN = 3
+    # Грубая оценка токенов на одно изображение: vision-модели тратят
+    # на картинку порядка 1-2К токенов, берём нижнюю границу.
+    _IMAGE_TOKENS_ESTIMATE = 1200
+
+    @classmethod
+    def _estimate_tokens(cls, chars: int) -> int:
+        """Оценка числа токенов по количеству символов.
+
+        Единый источник правды для гейта переполнения контекста (пороги
+        60/80%) и команды /tokens.
+
+        Args:
+            chars: Количество символов (системный промпт + история + вопрос).
+
+        Returns:
+            Оценка числа токенов, неотрицательная.
+        """
+        return max(0, chars // cls._CHARS_PER_TOKEN)
 
     # Смысловые подсказки: корень из запроса -> фрагменты имён таблиц
     _TABLE_KEYWORD_HINTS: dict[str, tuple[str, ...]] = {
@@ -334,7 +419,7 @@ class RepdixEngine:
         return (state.current_db or '').lower()
 
     def _get_db_type(self, state: SessionState) -> str:
-        """Возвращает тип текущей БД (mysql/postgresql/sqlite)."""
+        """Возвращает тип текущей БД (mysql/mariadb)."""
         if not self.db_manager or not state.current_db:
             return "mysql"
         try:
@@ -511,6 +596,21 @@ class RepdixEngine:
             return state.current_model
         return self.tool_model
 
+    def _display_model(self, alias: str) -> str:
+        """Разрешает алиас конфигурации в фактическое имя модели (для телеметрии).
+
+        Алиас — ключ из config/models.yaml (например tool_calling_model);
+        фактическое имя — model_name этой модели (то, что реально уходит
+        в API). Если llm_client отсутствует или модель неизвестна,
+        возвращается сам алиас (fail-soft: телеметрия не должна ронять ход).
+        """
+        if self.llm_client is None:
+            return alias
+        getter = getattr(self.llm_client, "get_model_display", None)
+        if not callable(getter):
+            return alias
+        return getter(alias)
+
     # ---------- Извлечение имени таблицы из истории ----------
     # Системные схемы/таблицы: не подсказываем их как «речь о таблице X».
     _SYSTEM_TABLES = {"information_schema", "pg_catalog", "sqlite_master"}
@@ -524,6 +624,7 @@ class RepdixEngine:
         """
 
         def _from_sql(sql: str) -> str | None:
+            """Извлечь таблицу из одного SQL, пропуская системные схемы/таблицы."""
             extracted = self._extract_table_from_sql(sql)
             if not extracted:
                 return None
@@ -857,6 +958,7 @@ class RepdixEngine:
         seen: set[tuple[str, str]] = set()
 
         def _add(item: tuple[str, str, dict | None]) -> None:
+            """Добавить элемент с дедупликацией по (schema, table) без учёта регистра."""
             key = (item[0].lower(), item[1].lower())
             if key not in seen:
                 seen.add(key)
@@ -950,19 +1052,26 @@ class RepdixEngine:
 
         return result
 
-    # ---------- Auto-compact ----------
+    # ---------- Compact (auto-compact и /compact) ----------
     async def _compact_history(self, state: SessionState, model_name: str,
                                 messages: list[dict]) -> str | None:
-        """Сжимает первые сообщения истории в короткое резюме (auto-compact).
+        """Сжимает сообщения диалога в короткое резюме.
+
+        Единая точка сжатия для auto-compact (порог 60%) и команды /compact:
+        одинаковый промпт, одинаковый формат результата. Если state.summary
+        уже существует, оно не сжимается заново, а передаётся модели как
+        «прежнее резюме» для обновления — это защита от деградации резюме
+        при повторных сжатия («телефон» и «резюме резюме»).
 
         Args:
-            state: Состояние сессии (для логов).
+            state: Состояние сессии (читает прежнее резюме, нужно для логов).
             model_name: Модель для сжатия.
-            messages: Сообщения, которые нужно сжать.
+            messages: Сообщения, которые нужно сжать (user/assistant).
 
         Returns:
-            Текст резюме или None при ошибке/пустом ответе. При None история
-            остаётся нетронутой (лучше переполнение, чем потеря контекста).
+            Текст резюме (не длиннее 1000 символов) или None при ошибке/пустом
+            ответе. При None история остаётся нетронутой (лучше переполнение,
+            чем потеря контекста).
         """
         if self.llm_client is None or not messages:
             return None
@@ -972,25 +1081,36 @@ class RepdixEngine:
         except (TypeError, ValueError):
             payload = str(messages)
 
+        prev_summary = (state.summary or "").strip()
+        if prev_summary:
+            instruction = (
+                "Прежнее резюме диалога:\n" + prev_summary +
+                "\n\nОбнови это резюме с учётом новых сообщений диалога "
+                "(не более 4 предложений). Сохрани все цифры, имена таблиц, "
+                "условия фильтрации и договорённости. "
+                "Без вступлений и воды."
+            )
+        else:
+            instruction = (
+                "Сожми этот диалог в краткое резюме (не более 4 предложений). "
+                "Сохрани все цифры, имена таблиц и условия фильтрации. "
+                "Без вступлений и воды."
+            )
+
         try:
             response = await self.llm_client.chat(
                 [
-                    {
-                        "role": "system",
-                        "content": (
-                            "Сожми этот диалог в 2 предложения. Сохрани все цифры, "
-                            "имена таблиц и условия фильтрации. Без вступлений и воды."
-                        ),
-                    },
+                    {"role": "system", "content": instruction},
                     {"role": "user", "content": payload},
                 ],
                 tools=None,
                 model_name=model_name,
             )
+            self._accumulate_usage(state, response)
             summary = (response["choices"][0]["message"].get("content") or "").strip()
         except Exception as e:
             logger.warning(
-                "Auto-compact: не удалось сжать историю для %s: %s",
+                "Compact: не удалось сжать историю для %s: %s",
                 getattr(state, "user_id", "?"), e,
             )
             return None
@@ -1002,12 +1122,20 @@ class RepdixEngine:
 
     # ---------- Главный обработчик ----------
     async def process_message(self, msg: ChatMessage) -> ChatResponse:
+        """Главный вход движка: маршрутизация (команды / LLM-агент), проверки
+        доступа и безопасности SQL, возврат ChatResponse."""
         user_id = msg.user_id
         state = self.sessions.get(user_id)
-        state.current_turn_id = uuid.uuid4().hex[:8]
+        state.current_turn_uid = uid_gen.generate(_sync=True)
         state.current_turn_step = 0
         state.current_turn_sql_count = 0
         state.current_turn_started_at = datetime.now().isoformat()
+        state.current_turn_usage = {}
+        state.current_turn_sqls = []
+        # Отображаемое имя модели разрешается заново на LLM-ветке хода;
+        # для команд остаётся пустым (в телеметрию уходит алиас
+        # last_model_used, например "algorithm (command)").
+        state.current_model_display = ""
         lock = state.lock
 
         # default_schema вычисляется ПОСЛЕ загрузки кэша (см. ниже): до
@@ -1048,8 +1176,6 @@ class RepdixEngine:
                         audit_answer = f.read()
                 except FileNotFoundError:
                     audit_answer = "Файл справки не найден. Используйте /db, /model, /sql."
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1120,32 +1246,100 @@ class RepdixEngine:
                 state.last_model_used = "algorithm (command)"
                 state.history = []
                 state.summary = ""
+                state.last_prompt_tokens = 0
                 if self.cache_manager is not None:
                     await self.cache_manager.delete(f"repdix:history:{user_id}")
                 await self._persist_session(state, user_id)
                 audit_answer = "История очищена. Долгосрочная память сохранена."
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
             # ---------- /tokens ----------
             if text == "/tokens":
                 state.last_model_used = "algorithm (command)"
-                total_chars = sum(len(str(m)) for m in state.history)
-                total_tokens = total_chars // 4
+                history_chars = sum(len(str(m)) for m in state.history)
+                history_tokens = self._estimate_tokens(history_chars)
                 model_to_use = self._route_query(text, state)
                 context_limit = 32768
                 if self.llm_client is not None:
                     context_limit = self.llm_client.get_context_length(model_to_use)
-                percent = (total_tokens / context_limit * 100) if context_limit > 0 else 0
-                audit_answer = (
-                    f"Сообщений в истории: {len(state.history)} из {self.max_history}. "
-                    f"Лимит контекста: {context_limit} токенов. "
-                    f"Текущий размер: ~{total_tokens} токенов ({percent:.1f}%)."
-                )
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
+                percent = (history_tokens / context_limit * 100) if context_limit > 0 else 0
+                lines = [
+                    f"Сообщений в истории: {len(state.history)} из {self.max_history}.",
+                    f"Лимит контекста: {context_limit} токенов.",
+                    f"История: ~{history_tokens} токенов ({percent:.1f}%).",
+                ]
+                if state.last_prompt_tokens > 0:
+                    prompt_percent = (
+                        (state.last_prompt_tokens / context_limit * 100)
+                        if context_limit > 0 else 0
+                    )
+                    lines.append(
+                        "Последний запрос (система+история+вопрос): "
+                        f"~{state.last_prompt_tokens} токенов ({prompt_percent:.1f}%)."
+                    )
+                audit_answer = "\n".join(lines)
+                self._log_audit(state, msg, audit_question, audit_answer)
+                return ChatResponse(text=audit_answer)
+
+            # ---------- /faq (отчёт и курируемые примеры, только админ) ----------
+            if text == "/faq" or text.startswith("/faq "):
+                state.last_model_used = "algorithm (command)"
+                if self.user_manager is None or not self.user_manager.is_admin(user_id):
+                    audit_answer = "⛔ Команда /faq доступна только администратору."
+                else:
+                    parts = text.split()
+                    if len(parts) == 1:
+                        audit_answer = await self._faq_report(30)
+                    elif parts[1] == "list":
+                        audit_answer = await self._faq_list()
+                    elif (
+                        len(parts) == 3 and parts[1] == "approve"
+                        and parts[2].isdigit()
+                    ):
+                        audit_answer = await self._faq_approve(
+                            int(parts[2]), user_id,
+                        )
+                    elif (
+                        len(parts) == 3 and parts[1] == "drop"
+                        and parts[2].isdigit()
+                    ):
+                        audit_answer = await self._faq_drop(int(parts[2]))
+                    elif len(parts) == 2 and parts[1].isdigit():
+                        days = int(parts[1])
+                        if 1 <= days <= 365:
+                            audit_answer = await self._faq_report(days)
+                        else:
+                            audit_answer = "Число дней должно быть от 1 до 365."
+                    else:
+                        audit_answer = (
+                            "Использование: /faq [дней] (целое 1–365, по "
+                            "умолчанию 30) | /faq list | /faq approve <№ "
+                            "группы из отчёта> | /faq drop <№ примера>."
+                        )
+                self._log_audit(state, msg, audit_question, audit_answer)
+                return ChatResponse(text=audit_answer)
+
+            # ---------- /feedback (отчёт по оценкам ответов, только админ) ----------
+            if text == "/feedback" or text.startswith("/feedback "):
+                state.last_model_used = "algorithm (command)"
+                if self.user_manager is None or not self.user_manager.is_admin(user_id):
+                    audit_answer = "⛔ Команда /feedback доступна только администратору."
+                else:
+                    parts = text.split()
+                    if len(parts) == 1:
+                        audit_answer = await self._feedback_report(30)
+                    elif len(parts) == 2 and parts[1].isdigit():
+                        days = int(parts[1])
+                        if 1 <= days <= 365:
+                            audit_answer = await self._feedback_report(days)
+                        else:
+                            audit_answer = "Число дней должно быть от 1 до 365."
+                    else:
+                        audit_answer = (
+                            "Использование: /feedback [дней] (целое "
+                            "1–365, по умолчанию 30)."
+                        )
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1154,8 +1348,6 @@ class RepdixEngine:
                 state.last_model_used = "algorithm (command)"
                 if not state.history:
                     audit_answer = "История диалога пуста."
-                    if self.show_model_in_response:
-                        audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
                 lines = []
@@ -1164,8 +1356,6 @@ class RepdixEngine:
                     content = str(m.get("content", ""))[:300]
                     lines.append(f"[{role}] {content}\n")
                 audit_answer = "".join(lines)
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1174,52 +1364,52 @@ class RepdixEngine:
                 if not state.history or len(state.history) < 4:
                     state.last_model_used = "algorithm (command)"
                     audit_answer = "История слишком коротка для сжатия."
-                    if self.show_model_in_response:
-                        audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
                 if self.llm_client is None:
                     state.last_model_used = "algorithm (command)"
                     audit_answer = "LLM не подключена, сжатие невозможно."
-                    if self.show_model_in_response:
-                        audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
-                try:
-                    state.last_model_used = state.current_model or "default"
-                    messages = [
-                        {"role": "system",
-                         "content": "Сожми следующий диалог в краткое резюме (не более 3-4 предложений). Сохрани ключевые факты, вопросы и ответы."},
-                        {"role": "user", "content": json.dumps(state.history, ensure_ascii=False)}
-                    ]
-                    response = await self.llm_client.chat(
-                        messages,
-                        model_name=state.current_model or self.tool_model,
+                state.last_model_used = state.current_model or "default"
+                # В телеметрию — фактическое имя модели, которая будет
+                # использована в вызове сжатия ниже (не алиас).
+                state.current_model_display = self._display_model(
+                    state.current_model or self.tool_model)
+                summary = await self._compact_history(
+                    state, state.current_model or self.tool_model, state.history,
+                )
+                if not summary:
+                    # Причина — в логе (WARNING из _compact_history); история
+                    # остаётся нетронутой.
+                    audit_answer = (
+                        "Не удалось сжать историю — история не изменена. "
+                        "Повторите позже или очистите её командой /clear."
                     )
-                    summary = response["choices"][0]["message"]["content"]
-                    state.summary = summary
-                    state.history = [{"role": "system", "content": f"Резюме предыдущего диалога: {summary}"}]
-                    if self.cache_manager is not None:
-                        await self.cache_manager.set(
-                            f"repdix:history:{user_id}",
-                            json.dumps(
-                                {"history": state.history, "summary": state.summary},
-                                ensure_ascii=False,
-                            ),
-                            ttl=86400,
-                        )
-                    await self._persist_session(state, user_id)
-                    audit_answer = f"История сжата. Новый размер: {len(state.history)} сообщений. Резюме: {summary[:300]}..."
-                    if self.show_model_in_response:
-                        audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
-                except Exception as e:
-                    audit_answer = f"Ошибка сжатия истории: {str(e)}"
-                    if self.show_model_in_response:
-                        audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
-                    self._log_audit(state, msg, audit_question, audit_answer)
-                    return ChatResponse(text=audit_answer)
+                removed_count = len(state.history)
+                state.summary = summary
+                # Резюме живёт только в state.summary (инжектится в системный
+                # промпт); system-сообщение в историю не кладём — иначе оно
+                # едет в промпт дважды и при следующем сжатии сжимается заново.
+                state.history = []
+                if self.cache_manager is not None:
+                    await self.cache_manager.set(
+                        f"repdix:history:{user_id}",
+                        json.dumps(
+                            {"history": state.history, "summary": state.summary},
+                            ensure_ascii=False,
+                        ),
+                        ttl=86400,
+                    )
+                await self._persist_session(state, user_id)
+                audit_answer = (
+                    f"История сжата в резюме (сообщений убрано: {removed_count}). "
+                    f"Резюме: {summary[:300]}..."
+                )
+                self._log_audit(state, msg, audit_question, audit_answer)
+                return ChatResponse(text=audit_answer)
 
             # ---------- /settings ----------
             if text == "/settings":
@@ -1290,8 +1480,6 @@ class RepdixEngine:
                 lines.append(f"Таймаут SQL: {timeout_val} сек.")
 
                 audit_answer = "\n".join(lines)
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1308,8 +1496,6 @@ class RepdixEngine:
                     state.long_term_facts.append(fact)
                     await self._save_memory(user_id, state.long_term_facts)
                     audit_answer = f"🧠 Запомнил: {fact}"
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1318,8 +1504,6 @@ class RepdixEngine:
                 state.last_model_used = "algorithm (command)"
                 memory_response = await self.render_memory(user_id, state=state)
                 audit_answer = memory_response.text
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(
                     text=audit_answer,
@@ -1343,8 +1527,6 @@ class RepdixEngine:
                     audit_answer = (
                         f"🗑 Факт удалён. Осталось: {len(state.long_term_facts)}."
                     )
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1353,6 +1535,7 @@ class RepdixEngine:
                 state.last_model_used = "algorithm (command)"
                 state.history = []
                 state.summary = ""
+                state.last_prompt_tokens = 0
                 state.long_term_facts = []
                 state.last_sqls = []
                 if self.cache_manager is not None:
@@ -1362,8 +1545,6 @@ class RepdixEngine:
                 audit_answer = (
                     "🔄 Всё сброшено: история и долгосрочная память очищены."
                 )
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1386,8 +1567,6 @@ class RepdixEngine:
                         f"БД: {display} "
                         f"(схема по умолчанию: {default_schema or '—'})"
                     )
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1413,8 +1592,6 @@ class RepdixEngine:
                                 f"  • {self.db_manager.get_db_display_name(n)}"
                             )
                 audit_answer = "\n".join(lines)
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1430,8 +1607,6 @@ class RepdixEngine:
                 else:
                     available_models = self.llm_client.get_model_names() if self.llm_client else []
                     audit_answer = f"Модель '{model_name}' не найдена или неоднозначна. Доступные: {', '.join(available_models)}"
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1441,8 +1616,6 @@ class RepdixEngine:
                     audit_answer = "Текущая модель: не выбрана (авто-роутер)"
                 else:
                     audit_answer = f"Текущая модель: {state.current_model}"
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1454,8 +1627,6 @@ class RepdixEngine:
                     audit_answer = "Доступные модели: " + ", ".join(names)
                 else:
                     audit_answer = "LLM не подключена"
-                if self.show_model_in_response:
-                    audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1476,8 +1647,6 @@ class RepdixEngine:
                             "⛔ Команда /sql доступна только пользователям с ролью "
                             "sql_executor. Обратитесь к администратору."
                         )
-                        if self.show_model_in_response:
-                            audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                         self._log_audit(state, msg, audit_question, audit_answer)
                         return ChatResponse(text=audit_answer)
 
@@ -1486,8 +1655,6 @@ class RepdixEngine:
                 if not is_valid:
                     log_violation(user_id or "unknown", sql, reason)
                     audit_answer = f"SQL отклонён: {reason}"
-                    if self.show_model_in_response:
-                        audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
 
@@ -1521,8 +1688,6 @@ class RepdixEngine:
                         else:
                             log_violation(user_id or "unknown", sql, f"RBAC: {rbac_msg}")
                             audit_answer = f"⛔ Доступ запрещен: {rbac_msg}"
-                            if self.show_model_in_response:
-                                audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                             self._log_audit(state, msg, audit_question, audit_answer)
                             return ChatResponse(text=audit_answer)
                     else:
@@ -1536,8 +1701,6 @@ class RepdixEngine:
 
                 if state.current_db is None:
                     audit_answer = "Сначала выберите БД командой /db <name>"
-                    if self.show_model_in_response:
-                        audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
 
@@ -1570,8 +1733,6 @@ class RepdixEngine:
                         duration_ms=duration * 1000,
                         rows_returned=len(rows),
                     )
-                    if self.show_model_in_response:
-                        audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
                 except Exception as e:
@@ -1594,8 +1755,6 @@ class RepdixEngine:
                         audit_answer = f"Запрос выполнялся слишком долго (лимит {timeout_val} сек) и был прерван."
                     else:
                         audit_answer = f"Ошибка выполнения запроса: {err_str}"
-                    if self.show_model_in_response:
-                        audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
 
@@ -1625,8 +1784,6 @@ class RepdixEngine:
                             "result": str(last_date),
                         }, ensure_ascii=False))
                         audit_answer = f"Последняя запись в таблице {text}: {last_date}"
-                        if self.show_model_in_response:
-                            audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                         self._log_audit(state, msg, audit_question, audit_answer)
                         return ChatResponse(text=audit_answer)
 
@@ -1634,8 +1791,6 @@ class RepdixEngine:
                     rows = await self.db_manager.get_table_schema(state.current_db, text)
                     if not rows:
                         audit_answer = f"Таблица '{text}' не найдена в текущей БД."
-                        if self.show_model_in_response:
-                            audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                         self._log_audit(state, msg, audit_question, audit_answer)
                         return ChatResponse(text=audit_answer)
 
@@ -1645,14 +1800,10 @@ class RepdixEngine:
                         "table": text,
                     }, ensure_ascii=False))
                     audit_answer = await self._format_sql_result(rows)
-                    if self.show_model_in_response:
-                        audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
                 except Exception as e:
                     audit_answer = f"Ошибка выполнения запроса: {str(e)}"
-                    if self.show_model_in_response:
-                        audit_answer += f"\n\n_Ответ от модели: {state.last_model_used}_"
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
 
@@ -1666,6 +1817,9 @@ class RepdixEngine:
             try:
                 model_to_use = self._route_query(msg.text, state)
                 state.last_model_used = model_to_use
+                # Фактическое имя модели (model_name из models.yaml) —
+                # в телеметрию; при сбое резолва остаётся алиас.
+                state.current_model_display = self._display_model(model_to_use)
 
                 db_type = self._get_db_type(state)
                 prompt_default_schema = self._get_default_schema(state)
@@ -1694,12 +1848,17 @@ class RepdixEngine:
                           "фильтрации."
                     )
 
+                # Курируемые FAQ-примеры (MySQL faq_examples): 1–3 самых
+                # похожих примера «вопрос → проверенный SQL».
+                faq_block = await self._faq_examples_block(msg.text or "")
+
                 _now = datetime.now().strftime("%Y-%m-%d %H:%M:%S %A")
                 system_content = (
                     base_prompt
                     + f"\n\nСегодня: {_now} (локальное время сервера). "
                     + "Используй эту дату для 'сегодня', 'вчера', 'на этой неделе' и т.п."
                     + last_sqls_block
+                    + faq_block
                     + (("\n\n" + schema) if schema else "")
                 )
 
@@ -1725,25 +1884,55 @@ class RepdixEngine:
                         )
 
                 context_limit = self.llm_client.get_context_length(model_to_use)
-                history_chars = sum(len(str(m)) for m in state.history)
-                estimated_tokens = (len(system_content) + history_chars + len(msg.text)) // 3
+
+                def _estimate_prompt_tokens() -> int:
+                    """Оценка токенов промпта: система + отправляемая история + вопрос.
+
+                    История считается только в том объёме, который реально
+                    уйдёт в промпт: хвост max_history без system-сообщений
+                    (они не отправляются, state.summary уже в системном
+                    промпте). Изображение добавляет фиксированную оценка
+                    _IMAGE_TOKENS_ESTIMATE.
+                    """
+                    prompt_history = [
+                        m for m in state.history[-self.max_history:]
+                        if m.get("role") != "system"
+                    ]
+                    chars = (
+                        len(system_content)
+                        + sum(len(str(m)) for m in prompt_history)
+                        + len(msg.text or "")
+                    )
+                    tokens = self._estimate_tokens(chars)
+                    if msg.image_base64:
+                        tokens += self._IMAGE_TOKENS_ESTIMATE
+                    return tokens
+
+                estimated_tokens = _estimate_prompt_tokens()
 
                 if estimated_tokens > context_limit * 0.6 and len(state.history) >= 4:
                     compacted = await self._compact_history(
                         state, model_to_use, state.history[:4],
                     )
                     if compacted:
+                        prev_summary = state.summary or ""
                         state.summary = compacted
-                        state.history = [
-                            {
-                                "role": "system",
-                                "content": "Резюме предыдущего диалога: " + compacted,
-                            }
-                        ] + state.history[4:]
-                        history_chars = sum(len(str(m)) for m in state.history)
-                        estimated_tokens = (
-                            len(system_content) + history_chars + len(msg.text)
-                        ) // 3
+                        # Резюме живёт только в state.summary и один раз
+                        # инжектится в системный промпт. В историю его
+                        # system-сообщением не кладём: иначе текст едет
+                        # в промпт дважды, а при следующем сжатии
+                        # сжимается повторно («резюме резюме»).
+                        state.history = state.history[4:]
+                        if prev_summary:
+                            system_content = system_content.replace(
+                                "\n\nРезюме предыдущего диалога: " + prev_summary,
+                                "",
+                                1,
+                            )
+                        system_content += (
+                            "\n\nРезюме предыдущего диалога: " + compacted
+                        )
+                        estimated_tokens = _estimate_prompt_tokens()
 
                 if estimated_tokens > context_limit * 0.8:
                     if len(state.history) > 2:
@@ -1752,8 +1941,7 @@ class RepdixEngine:
                             len(state.history),
                         )
                         state.history = state.history[-2:]
-                        history_chars = sum(len(str(m)) for m in state.history)
-                        estimated_tokens = (len(system_content) + history_chars + len(msg.text)) // 3
+                        estimated_tokens = _estimate_prompt_tokens()
                         if estimated_tokens > context_limit * 0.8:
                             audit_answer = "Контекст переполнен даже после обрезки. Используйте /compact или /clear."
                             self._log_audit(state, msg, audit_question, audit_answer)
@@ -1763,6 +1951,8 @@ class RepdixEngine:
                         self._log_audit(state, msg, audit_question, audit_answer)
                         return ChatResponse(text=audit_answer)
 
+                state.last_prompt_tokens = estimated_tokens
+
                 if msg.image_base64:
                     system_content += (
                         "\n\nПользователь прислал изображение. Проанализируй его "
@@ -1771,7 +1961,12 @@ class RepdixEngine:
                     )
 
                 messages: list[dict] = [{"role": "system", "content": system_content}]
-                messages.extend(state.history[-self.max_history:])
+                # System-сообщения в истории (устаревшие дампы Redis) не
+                # отправляем: state.summary уже учтён в системном промпте.
+                messages.extend([
+                    m for m in state.history[-self.max_history:]
+                    if m.get("role") != "system"
+                ])
 
                 if msg.image_base64:
                     user_content = [
@@ -1805,6 +2000,7 @@ class RepdixEngine:
                         model_name=model_to_use,
                         tool_choice="auto",
                     )
+                    self._accumulate_usage(state, response)
                     choice = response["choices"][0]["message"]
                     tool_calls = choice.get("tool_calls")
 
@@ -1946,7 +2142,10 @@ class RepdixEngine:
                             messages.append({
                                 "role": "tool",
                                 "tool_call_id": tool_call["id"],
-                                "content": f"Ошибка: {reason}",
+                                # Инструкция из README 3.2: текст причины
+                                # (reason) не изменяется, добавляется указание
+                                # исправить SQL и повторить.
+                                "content": f"Ошибка: {reason}. Исправь SQL и повтори.",
                             })
                             continue
 
@@ -2076,6 +2275,12 @@ class RepdixEngine:
                             logger.info("Executed SQL: %s", audit_sql)
                             state.last_sqls.append(audit_sql)
                             state.current_turn_sql_count += 1
+                            # SQL текущего хода — для телеметрии и /faq approve.
+                            state.current_turn_sqls.append(audit_sql)
+                            if len(state.current_turn_sqls) > 10:
+                                state.current_turn_sqls = (
+                                    state.current_turn_sqls[-10:]
+                                )
                             if len(state.last_sqls) > 20:
                                 state.last_sqls = state.last_sqls[-20:]
                         except Exception as e:
@@ -2088,9 +2293,18 @@ class RepdixEngine:
                             )
                             if "timeout" in err_str.lower() or "MAX_EXECUTION_TIME" in err_str:
                                 timeout_val = os.environ.get('SQL_QUERY_TIMEOUT', '15')
-                                error_msg = f"Запрос выполнялся слишком долго (лимит {timeout_val} сек) и был прерван."
+                                # Инструкция из README 3.2 для таймаута.
+                                error_msg = (
+                                    f"Запрос выполнялся слишком долго (лимит {timeout_val} сек) "
+                                    "и был прерван. Упрости запрос (меньше JOIN, уже WHERE) "
+                                    "и повтори, не меняя тему."
+                                )
                             else:
-                                error_msg = f"Ошибка выполнения запроса: {err_str}"
+                                # Инструкция из README 3.2 для ошибок выполнения.
+                                error_msg = (
+                                    f"Ошибка выполнения запроса: {err_str}. "
+                                    "Прочитай текст ошибки и исправь SQL, не меняя тему."
+                                )
                             messages.append({
                                 "role": "tool",
                                 "tool_call_id": tool_call["id"],
@@ -2113,6 +2327,7 @@ class RepdixEngine:
                         "content": "Ты уже собрал достаточно данных. НАПИШИ ФИНАЛЬНЫЙ ОТВЕТ ПОЛЬЗОВАТЕЛЮ. Больше не вызывай инструменты.",
                     })
                     final_response = await self.llm_client.chat(messages, tools=None, model_name=model_to_use)
+                    self._accumulate_usage(state, final_response)
                     choice = final_response["choices"][0]
                     final_text = choice["message"].get("content") or ""
                     finish_reason = choice.get("finish_reason")
@@ -2153,6 +2368,7 @@ class RepdixEngine:
                                 messages_continue, tools=None,
                                 model_name=model_to_use,
                             )
+                            self._accumulate_usage(state, response_cont)
                             cont_text = (
                                 response_cont["choices"][0]["message"].get("content")
                                 or ""
@@ -2189,10 +2405,20 @@ class RepdixEngine:
                     state, user_id, msg.chat_id, audit_question, final_text,
                 )
 
-                if self.show_model_in_response:
-                    final_text += f"\n\n_Ответ от модели: {state.last_model_used}_"
 
-                return ChatResponse(text=final_text)
+                # Кнопки оценки ответа (👍/👎) — только на итоговом анализе
+                # LLM-ветки и только при включённой телеметрии (без неё
+                # оценку негде хранить). Команды и детерминированные
+                # ответы кнопок не получают.
+                feedback_markup = (
+                    self._build_feedback_markup(
+                        state.current_turn_uid, user_id,
+                    )
+                    if self.telemetry.enabled else None
+                )
+                return ChatResponse(
+                    text=final_text, reply_markup=feedback_markup,
+                )
 
             except Exception as e:
                 logger.exception("Ошибка LLM")
@@ -2444,8 +2670,10 @@ class RepdixEngine:
                              user_text: str, assistant_text: str) -> None:
         """Сохраняет пару user/assistant в историю и Redis.
 
-        ВАЖНО: обрезка идёт по парам, чтобы не терять контекст. System-сообщения
-        [executed_sql] остаются в истории, но при обрезке удаляются первыми.
+        ВАЖНО: обрезка идёт по парам, чтобы не терять контекст. Устаревшие
+        system-сообщения (из старых дампов Redis) при обрезке удаляются
+        первыми; в промпт они не отправляются — state.summary инжектится
+        в системный промпт отдельно.
         """
         state.history.append({"role": "user", "content": user_text})
         state.history.append({"role": "assistant", "content": assistant_text})
@@ -2520,6 +2748,7 @@ class RepdixEngine:
                 columns_cache.setdefault(table_part.lower(), names)
 
         def _getter(name: str) -> list[str] | None:
+            """Геттер колонок таблицы для expand_select_star: по полному имени или последнему компоненту."""
             key = str(name or "").lower()
             if not key:
                 return None
@@ -2599,18 +2828,448 @@ class RepdixEngine:
             return "truncated"
         return "ok"
 
+    async def _faq_report(self, days: int) -> str:
+        """Собирает отчёт /faq из MySQL-телеметрии (read-only, без LLM).
+
+        Отчёт — инструмент наблюдения: помимо топ-N групп с полным списком
+        исходных вопросов (идентификаторы ``turns.uid``) содержит счётчики
+        журнала действий за период (``faq_actions``, fail-soft: ошибка
+        чтения → отметка «данные недоступны» в отчёте) и распределение
+        размеров групп.
+
+        Args:
+            days: глубина периода в днях.
+
+        Returns:
+            Текст отчёта. При выключенной телеметрии (нет подключения к
+            db_repdix) — внятное сообщение (команда не падает).
+        """
+        if not self.telemetry.enabled:
+            return (
+                "Телеметрия пуста или выключена: подключение к MySQL "
+                "(db_repdix) не установлено."
+            )
+        try:
+            rows, total = await fetch_question_rows(self.telemetry.pool, days)
+        except Exception as e:
+            logger.warning("faq: не удалось прочитать телеметрию: %s", e)
+            return f"Не удалось прочитать телеметрию: {e}"
+        # Группы последнего отчёта — для /faq approve <N> (N — номер из
+        # этого отчёта; хранится в памяти процесса до следующего /faq).
+        self._last_faq_groups = rank_groups(rows)
+        self._last_faq_days = days
+        # Счётчики журнала действий за период: fail-soft внутри
+        # fetch_action_counts (ошибка чтения → None → в отчёте отметка
+        # «данные недоступны»; сам отчёт при этом не роняется).
+        action_counts = await fetch_action_counts(self.telemetry.pool, days)
+        return build_report(rows, days, total, action_counts)
+
+    # ------------------------------------------------------------------
+    # Оценки ответов (кнопки 👍/👎 под итоговым анализом)
+    # ------------------------------------------------------------------
+
+    def _remember_turn_meta(self, *, turn_uid: int, user_id: str,
+                            model: str | None, question: str) -> None:
+        """Запоминает мету последнего хода для оценок (индекс в памяти).
+
+        Вызывается из _log_audit(): к моменту нажатия пользователем
+        👍/👎 очередь телеметрии могла ещё не слиться в MySQL, поэтому
+        rate_turn() сначала смотрит в этот индекс и лишь затем читает
+        таблицу turns. Индекс ограничен (_TURN_META_LIMIT), старейшие
+        записи вытесняются.
+
+        Args:
+            turn_uid: uid хода (0 — индекс не пополняется).
+            user_id: автор вопроса (владелец хода для проверки оценок).
+            model: модель хода (дубль в строку оценки).
+            question: текст вопроса (превью обрезается до 500 символов).
+        """
+        if not turn_uid:
+            return
+        self._turn_meta_index[turn_uid] = {
+            "user_id": str(user_id),
+            "model": model,
+            "question_preview": str(question or "")[:500],
+        }
+        self._turn_meta_index.move_to_end(turn_uid)
+        while len(self._turn_meta_index) > _TURN_META_LIMIT:
+            self._turn_meta_index.popitem(last=False)
+
+    @staticmethod
+    def _build_feedback_markup(turn_uid: int, user_id: str) -> dict | None:
+        """Собирает inline-клавиатуру «👍 / 👎» под ответом для оценки.
+
+        callback_data содержит user_id автора — быстрый фильтр «оценку
+        может нажать только автор вопроса» для групповых чатов (формальная
+        проверка владельца — в rate_turn() по мете хода).
+
+        Args:
+            turn_uid: uid оцениваемого хода (0 — кнопок нет).
+            user_id: автор вопроса.
+
+        Returns:
+            dict-клавиатура Telegram или None.
+        """
+        if not turn_uid:
+            return None
+        return {"inline_keyboard": [[
+            {
+                "text": "👍",
+                "callback_data": f"rate_{user_id}_{turn_uid}_up",
+            },
+            {
+                "text": "👎",
+                "callback_data": f"rate_{user_id}_{turn_uid}_down",
+            },
+        ]]}
+
+    async def rate_turn(self, user_id: str, chat_id: str, turn_uid: int,
+                        rating: str) -> tuple[bool, str]:
+        """Сохраняет оценку ответа пользователя (👍/👎) в turn_feedback.
+
+        Проверки: оценка только автором вопроса (мета — из индекса
+        последних ходов, при промахе — из таблицы turns телеметрии);
+        в строку оценки дублируются model/question_preview — краткое
+        саммари для отчёта /feedback без JOIN. Повторная оценка
+        перезаписывает предыдущую (UPSERT, комментарий сохраняется).
+
+        Args:
+            user_id: ID поставившего оценку (строка ядра).
+            chat_id: ID чата (строка ядра).
+            turn_uid: uid оцениваемого хода (18-значный bigint).
+            rating: ``up`` или ``down``.
+
+        Returns:
+            ``(успех, сообщение пользователю)``. Отказ — невалидная
+            оценка, телеметрия выключена, ход не найден, оценивающий не
+            автор вопроса или ошибка БД.
+        """
+        if rating not in VALID_RATINGS:
+            return False, "Неизвестная оценка."
+        if not self.telemetry.enabled:
+            return False, (
+                "Оценки недоступны: телеметрия MySQL (db_repdix) не "
+                "подключена."
+            )
+        if not turn_uid:
+            return False, "Не удалось опознать ход для оценки."
+        meta = self._turn_meta_index.get(turn_uid)
+        if meta is None:
+            # В индексе только последние ходы: для старых сообщений
+            # (или после перезапуска процесса) — фолбэк в таблицу turns.
+            try:
+                meta = await fetch_turn_meta(self.telemetry.pool, turn_uid)
+            except Exception as e:
+                logger.warning(
+                    "feedback: не удалось прочитать ход %s из телеметрии: %s",
+                    turn_uid, e,
+                )
+                meta = None
+        if meta is None:
+            return False, (
+                "Не удалось найти ход для оценки — возможно, база "
+                "телеметрии сброшена."
+            )
+        if str(meta.get("user_id") or "") != str(user_id):
+            return False, "Оценить ответ может только автор вопроса."
+        ok = await save_rating(
+            self.telemetry.pool,
+            turn_uid=turn_uid, user_id=user_id, chat_id=chat_id,
+            model=meta.get("model"),
+            question_preview=meta.get("question_preview"),
+            rating=rating,
+        )
+        if not ok:
+            return False, "Не удалось сохранить оценку — телеметрия недоступна."
+        return True, "Спасибо! Оценка учтена."
+
+    async def save_feedback_comment(self, user_id: str, turn_uid: int,
+                                    comment: str) -> tuple[bool, str]:
+        """Сохраняет комментарий пользователя к его оценке ответа.
+
+        Комментарий возможен только к существующей оценке (строка
+        turn_feedback пары (turn_uid, user_id)); владельца гарантирует
+        сам UX: кнопка «💬 Комментарий» появляется после нажатия 👍/👎
+        и FSM-ввод привязан к пользователю.
+
+        Args:
+            user_id: автор оценки (строка ядра).
+            turn_uid: uid оцениваемого хода (18-значный bigint).
+            comment: текст комментария.
+
+        Returns:
+            ``(успех, сообщение пользователю)``.
+        """
+        if not self.telemetry.enabled:
+            return False, (
+                "Оценки недоступны: телеметрия MySQL (db_repdix) не "
+                "подключена."
+            )
+        if not comment or not comment.strip():
+            return False, "Комментарий не может быть пустым."
+        ok = await save_comment(
+            self.telemetry.pool, turn_uid, user_id, comment,
+        )
+        if not ok:
+            return False, (
+                "Не удалось сохранить комментарий: оценка не найдена или "
+                "телеметрия недоступна."
+            )
+        return True, "Комментарий сохранён. Спасибо!"
+
+    async def _feedback_report(self, days: int) -> str:
+        """Собирает отчёт /feedback из MySQL-телеметрии (read-only).
+
+        Args:
+            days: глубина периода в днях.
+
+        Returns:
+            Текст отчёта (общая статистика, разрез по моделям, последние
+            плохие оценки). При выключенной телеметрии — внятное сообщение
+            (команда не падает).
+        """
+        if not self.telemetry.enabled:
+            return (
+                "Телеметрия пуста или выключена: подключение к MySQL "
+                "(db_repdix) не установлено."
+            )
+        try:
+            data = await fetch_feedback_report(self.telemetry.pool, days)
+        except Exception as e:
+            logger.warning("feedback: не удалось прочитать оценки: %s", e)
+            return f"Не удалось прочитать оценки: {e}"
+        return build_feedback_report(data, days)
+
+    async def _faq_approve(self, index: int, user_id: str) -> str:
+        """Одобряет группу вопросов как FAQ-пример «вопрос → проверенный SQL».
+
+        Берёт группу № ``index`` из последнего отчёта ``/faq``, находит в
+        телеметрии самый свежий ход этой группы, в котором выполнился SQL,
+        и сохраняет пару в таблицу ``faq_examples`` (MySQL, db_repdix).
+        Если пример с таким же нормализованным вопросом уже есть —
+        обновляет его. Кэш инъекций в промпт инвалидируется. Успешное
+        одобрение фиксируется в журнале действий ``faq_actions``
+        (app/core/faq_journal.py, fail-open): метка approve — сигнал,
+        который нельзя восстановить задним числом.
+
+        Args:
+            index: номер группы в последнем отчёте (1-based).
+            user_id: администратор, одобривший пример (метаданные).
+
+        Returns:
+            Сообщение об результате (одобрено/обновлено, нет группы,
+            не было SQL, база данных недоступна).
+        """
+        groups = self._last_faq_groups
+        if not groups:
+            return (
+                "Сначала выполните /faq — номер группы берётся из "
+                "свежего отчёта."
+            )
+        if not 1 <= index <= len(groups):
+            return (
+                f"Группы №{index} нет в последнем отчёте "
+                f"(всего групп: {len(groups)})."
+            )
+        group = groups[index - 1]
+        if not self.telemetry.enabled:
+            return (
+                "Телеметрия пуста или выключена: подключение к MySQL "
+                "(db_repdix) не установлено."
+            )
+        try:
+            rows, _total = await fetch_question_rows(
+                self.telemetry.pool, self._last_faq_days,
+            )
+        except Exception as e:
+            logger.warning("faq: не удалось прочитать телеметрию: %s", e)
+            return f"Не удалось прочитать телеметрию: {e}"
+
+        # Самый свежий ход группы с выполненным SQL (последний SQL хода —
+        # тот, который сформировал ответ).
+        candidates = sorted(
+            (
+                row for row in rows
+                if normalize_question(
+                    str(row.get("question") or "")
+                ) == group["key"]
+            ),
+            key=lambda row: str(row.get("ts") or ""),
+            reverse=True,
+        )
+        best_sql = ""
+        best_ts = ""
+        for row in candidates:
+            sqls = parse_turn_sqls(row.get("sqls"))
+            if sqls:
+                best_sql = sqls[-1]
+                best_ts = str(row.get("ts") or "")
+                break
+        if not best_sql:
+            return (
+                f"В ходах группы «{group['key'][:60]}» не выполнено ни "
+                "одного SQL — одобрять нечего."
+            )
+
+        entries = await load_faq_entries(self.telemetry.pool)
+        entry = make_faq_entry(
+            question=group["question"], sql=best_sql,
+            user_id=user_id, source_ts=best_ts,
+        )
+        existing = next(
+            (
+                position for position, item in enumerate(entries)
+                if normalize_question(str(item.get("question") or ""))
+                == group["key"]
+            ),
+            None,
+        )
+        if existing is None:
+            entries.append(entry)
+            action = "добавлен"
+        else:
+            entries[existing] = entry
+            action = "обновлён"
+        if not await save_faq_entries(self.telemetry.pool, entries):
+            return "Не удалось сохранить в базу (db_repdix) — повторите позже."
+        self._faq_cache_at = 0.0
+        # Журнал действий /faq: метка approve рождается только в момент
+        # действия админа и не восстанавливается задним числом (данные для
+        # решения о необходимости семантической близости). fail-open:
+        # ошибка записи журнала не влияет на результат одобрения.
+        await log_faq_action(
+            self.telemetry.pool,
+            ACTION_APPROVE,
+            actor_id=user_id,
+            group_index=index,
+            question=str(group["question"]),
+            details={"updated": existing is not None, "source_ts": best_ts},
+        )
+        return (
+            f"✅ FAQ-пример {action} (№{len(entries)}): "
+            f"«{str(group['question'])[:80]}»\nSQL: {best_sql[:200]}"
+        )
+
+    async def _faq_list(self) -> str:
+        """Показывает курируемые FAQ-примеры из MySQL (нумерованный список).
+
+        Returns:
+            Список с номерами (для ``/faq drop <N>``) либо сообщение
+            «пока пусто» с подсказкой.
+        """
+        if not self.telemetry.enabled:
+            return (
+                "Телеметрия пуста или выключена: подключение к MySQL "
+                "(db_repdix) не установлено."
+            )
+        entries = await load_faq_entries(self.telemetry.pool)
+        if not entries:
+            return (
+                "FAQ-примеров пока нет. Выполните /faq, затем "
+                "/faq approve <номер группы>."
+            )
+        lines = [f"📚 FAQ-примеры ({len(entries)}):", ""]
+        for position, entry in enumerate(entries, 1):
+            question = str(entry.get("question") or "")[:80]
+            sql = str(entry.get("sql") or "")
+            sql_short = sql[:100] + ("…" if len(sql) > 100 else "")
+            created = str(entry.get("created_at") or "")[:10]
+            lines.append(f"{position}. {question}")
+            lines.append(f"   SQL: {sql_short}; {created}")
+        lines.append("")
+        lines.append("Удалить пример: /faq drop <номер>.")
+        return "\n".join(lines)
+
+    async def _faq_drop(self, index: int) -> str:
+        """Удаляет FAQ-пример по номеру из ``/faq list``.
+
+        Args:
+            index: номер примера (1-based).
+
+        Returns:
+            Сообщение об результате.
+        """
+        entries = await load_faq_entries(self.telemetry.pool)
+        if not entries:
+            return "FAQ пуст — удалять нечего."
+        if not 1 <= index <= len(entries):
+            return f"Примера №{index} нет (всего: {len(entries)})."
+        removed = entries.pop(index - 1)
+        if not await save_faq_entries(self.telemetry.pool, entries):
+            return "Не удалось сохранить в базу (db_repdix) — повторите позже."
+        self._faq_cache_at = 0.0
+        return (
+            f"✅ Пример удалён: «{str(removed.get('question') or '')[:80]}»"
+        )
+
+    async def _get_faq_entries(self) -> list[dict]:
+        """Возвращает FAQ-примеры из MySQL с кэшем в памяти (TTL).
+
+        Кэшируются и непустые, и пустые результаты — чтобы не обращаться
+        к БД на каждое сообщение, когда FAQ пуст. Инвалидация — при
+        approve/drop (``_faq_cache_at = 0``).
+
+        Returns:
+            Список записей (пустой — БД недоступна или FAQ пуст).
+        """
+        now = time.monotonic()
+        if now - self._faq_cache_at < _FAQ_CACHE_TTL:
+            return self._faq_cache_entries
+        entries = await load_faq_entries(self.telemetry.pool)
+        self._faq_cache_at = now
+        self._faq_cache_entries = entries
+        return entries
+
+    async def _faq_examples_block(self, question: str) -> str:
+        """Собирает блок промпта с самыми похожими FAQ-примерами.
+
+        Отбирает не более ``_FAQ_INJECT_LIMIT`` примеров по похожести с
+        вопросом (app/core/faq_store.py::find_similar_faq). Нет примеров
+        или нет похожих — пустая строка (блок в промпт не попадает).
+        Ошибки БД обработаны внутри load_faq_entries (пустой список).
+
+        Args:
+            question: вопрос пользователя (сырой текст).
+
+        Returns:
+            Блок для системного промпта или пустая строка.
+        """
+        entries = await self._get_faq_entries()
+        if not entries:
+            return ""
+        similar = find_similar_faq(question, entries, limit=_FAQ_INJECT_LIMIT)
+        if not similar:
+            return ""
+        lines = [
+            "\n\nПроверенные запросы (выборка администратора — используй "
+            "как ориентир для похожих вопросов):"
+        ]
+        for entry in similar:
+            lines.append(
+                f"- Вопрос: {str(entry.get('question') or '')}\n"
+                f"  SQL: {str(entry.get('sql') or '')}"
+            )
+        lines.append(
+            "Если вопрос отличается по смыслу — не копируй SQL дословно, "
+            "адаптируй условия фильтрации."
+        )
+        return "\n".join(lines)
+
     def _log_audit(self, state: SessionState, msg: ChatMessage,
                     question: str, answer: str) -> None:
+        """Структурированный аудит хода в audit.log (JSON) + сводка в очередь телеметрии."""
         data = {
             "timestamp": datetime.now().isoformat(),
             "user_id": msg.user_id,
             "chat_id": msg.chat_id,
+            "platform": msg.platform,
+            "bot_id": msg.bot_id,
             "question": question,
             "answer": answer,
             "db": state.current_db,
             "model": state.current_model or "default",
             "model_used": state.last_model_used,
-            "turn_id": state.current_turn_id,
+            "turn_uid": state.current_turn_uid,
             "turn": state.current_turn_step,
             "status": self._classify_answer_status(answer),
             "sql_count": state.current_turn_sql_count,
@@ -2624,6 +3283,74 @@ class RepdixEngine:
                 3,
             )
         audit_logger.info(json.dumps(data, ensure_ascii=False))
+        # Дублируем сводку хода в MySQL-телеметрию (неблокирующая постановка
+        # в очередь; при выключенной телеметрии — no-op с WARNING один раз
+        # на инстанс). Полный текст вопроса и ответа теперь пишется и в
+        # таблицу turns (колонки question/answer — доступ из внешних
+        # приложений); audit.log продолжает хранить полную аудиторскую
+        # запись. Здесь также метрики хода и SQL хода (для /faq approve).
+        self.telemetry.log_turn({
+            "ts": data["timestamp"],
+            "turn_uid": data["turn_uid"],
+            "user_id": msg.user_id,
+            "chat_id": msg.chat_id,
+            "platform": msg.platform,
+            "bot_id": msg.bot_id,
+            # turns.model — фактическое имя использованной модели
+            # (model_name из models.yaml), а не алиас конфигурации;
+            # если имя не разрешено (команды, нет llm_client) — алиас.
+            "model": state.current_model_display or data["model_used"],
+            "question": question,
+            # Ключ дешёвой агрегации по нормализованному тексту вопроса:
+            # sha256-хеш (faq_report.question_norm_key) + версия правил
+            # нормализации; GROUP BY question_norm в SQL не требует
+            # пересчёта нормализации по истории. Старые строки догоняет
+            # ручной батчевый скрипт backfill_question_norm.py.
+            "question_norm": question_norm_key(question),
+            "question_norm_ver": NORMALIZATION_VERSION,
+            "answer": answer,
+            "answer_status": data["status"],
+            "steps_used": data["steps_used"],
+            "sql_count": data["sql_count"],
+            "duration_sec": data.get("duration_sec"),
+            "prompt_tokens": state.current_turn_usage.get("prompt_tokens"),
+            "completion_tokens": state.current_turn_usage.get("completion_tokens"),
+            "total_tokens": state.current_turn_usage.get("total_tokens"),
+            "sqls": (
+                json.dumps(
+                    [str(s)[:2000] for s in state.current_turn_sqls],
+                    ensure_ascii=False,
+                )
+                if state.current_turn_sqls else None
+            ),
+        })
+        # Мета хода в индекс оценок: очередь log_turn может не успеть
+        # слиться к моменту нажатия пользователем 👍/👎 — rate_turn()
+        # берёт мету сначала отсюда (см. _remember_turn_meta).
+        self._remember_turn_meta(
+            turn_uid=data["turn_uid"], user_id=msg.user_id,
+            model=data["model_used"], question=question,
+        )
+
+    def _accumulate_usage(self, state: SessionState,
+                            response: dict | None) -> None:
+        """Накапливает расход токенов LLM по всем вызовам хода.
+
+        Args:
+            state: состояние сессии (хранит аккумулятор current_turn_usage,
+                сбрасывается в начале каждого вопроса).
+            response: ответ LLM (результат model_dump()); может быть None
+                или без поля usage (например, у некоторых прокси).
+        """
+        usage = (response or {}).get("usage") or {}
+        if not isinstance(usage, dict):
+            return
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            value = usage.get(key)
+            if isinstance(value, int) and value >= 0:
+                state.current_turn_usage[key] = (
+                    state.current_turn_usage.get(key, 0) + value
+                )
 
     def _log_turn_summary(self, state: SessionState, user_id: str,
                            chat_id: str, question: str, answer: str) -> None:
@@ -2631,7 +3358,7 @@ class RepdixEngine:
         data = {
             "timestamp": datetime.now().isoformat(),
             "type": "turn_summary",
-            "turn_id": state.current_turn_id,
+            "turn_uid": state.current_turn_uid,
             "user_id": user_id,
             "chat_id": chat_id,
             "question_preview": str(question or "")[:200],
@@ -2656,7 +3383,7 @@ class RepdixEngine:
                         tool: str = "execute_sql") -> None:
         """Пишет SQL-аудит. source: 'llm' (из tool_call) или 'manual' (/sql).
 
-        turn_id/user_id/chat_id/step связывают запись с конкретным turn.
+        turn_uid/user_id/chat_id/step связывают запись с конкретным turn.
         """
         data = {
             "timestamp": datetime.now().isoformat(),
@@ -2664,7 +3391,9 @@ class RepdixEngine:
             "sql": sql,
             "duration_sec": round(duration, 3),
             "status": status,
-            "turn_id": getattr(state, "current_turn_id", "") if state else "",
+            "turn_uid": (
+                getattr(state, "current_turn_uid", 0) if state else 0
+            ),
             "user_id": user_id,
             "chat_id": chat_id,
             "step": getattr(state, "current_turn_step", 0) if state else 0,

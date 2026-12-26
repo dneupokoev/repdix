@@ -1,5 +1,5 @@
 # app/core/db_manager.py
-dv_file_version = '261030.12'
+dv_file_version = '261207.03'
 """Менеджер подключений к базам данных (MySQL / MariaDB)."""
 
 import asyncio
@@ -185,7 +185,9 @@ class DBManager:
             вычитанием exclude_schemas и технических схем;
           - не задано — fallback [conf["database"]].
 
-        При ошибке SQL логируется warning и возвращается fallback.
+        При ошибке SQL в режиме "auto" (MySQL) пишется ERROR и
+        возвращается пустой список — явный сигнал «схемы недоступны»:
+        ложный fallback подменял бы картину схем для LLM.
         """
         cache_key = ("schemas", db_name)
         cached = self._cache_get(cache_key)
@@ -197,6 +199,7 @@ class DBManager:
         fallback_db = (conf.get("database") or "").strip()
 
         def _fallback() -> list[str]:
+            """Fallback-схема по умолчанию: имя БД из конфига, если не техническое."""
             if db_type == "mysql" and fallback_db and not is_technical(fallback_db):
                 return [fallback_db]
             return []
@@ -303,8 +306,11 @@ class DBManager:
                 init_statements_conf = None
 
             if init_statements_conf:
+                # Подстановка {timeout} = SQL_QUERY_TIMEOUT в секундах
+                # (README, раздел 4, пункт «init_statements»).
                 init_stmts = [
-                    str(stmt).strip() for stmt in init_statements_conf
+                    str(stmt).strip().replace("{timeout}", str(self.query_timeout))
+                    for stmt in init_statements_conf
                     if str(stmt).strip()
                 ]
                 for stmt in init_stmts:
@@ -478,6 +484,7 @@ class DBManager:
 
         if db_type == 'mysql':
             async def _run_mysql_query() -> list[dict]:
+                """Выполнить запрос в пуле MySQL; fetchmany(limit+1) вместо fetchall."""
                 async with pool.acquire() as conn:
                     async with conn.cursor() as cur:
                         if params is not None:

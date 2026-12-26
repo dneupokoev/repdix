@@ -150,3 +150,36 @@ def test_close_closes_all_clients(models_yaml, monkeypatch):
 
     assert client1.close_calls == 1
     assert client2.close_calls == 1
+
+
+def test_get_model_display_resolves_real_name(tmp_path):
+    """get_model_display: алиас конфигурации → фактическое model_name.
+
+    Телеметрия (turns.model) должна писать реальное имя использованной
+    модели, а не алиас из models.yaml. model_name не задан или модель
+    неизвестна — возвращается сам алиас (fail-soft).
+    """
+    path = tmp_path / "models.yaml"
+    path.write_text(yaml.safe_dump({
+        "models": {
+            "tool_calling_model": {
+                "base_url": "http://localhost:1234/v1",
+                "api_key": "test",
+                "model_name": "deepseek-chat",
+                "supports_tools": True,
+            },
+            "no_model_name": {
+                "base_url": "http://localhost:1234/v1",
+                "api_key": "test",
+            },
+        },
+    }), encoding="utf-8")
+
+    llm = LLMClient(config_path=str(path))
+
+    # Алиас → фактическое имя модели из конфигурации.
+    assert llm.get_model_display("tool_calling_model") == "deepseek-chat"
+    # model_name не задан — возвращается сам алиас.
+    assert llm.get_model_display("no_model_name") == "no_model_name"
+    # Неизвестная модель — возвращается алиас (без исключения).
+    assert llm.get_model_display("unknown-model") == "unknown-model"

@@ -1,5 +1,5 @@
 # app/core/session.py
-dv_file_version = '261103.02'
+dv_file_version = '261207.06'
 """Состояние сессии пользователя для repdix."""
 
 import asyncio
@@ -25,20 +25,39 @@ class SessionState:
         current_db: Выбранная БД (имя из databases.yaml).
         current_model: Явно выбранная модель (None = авто-роутер).
         last_model_used: Для отображения в /settings и аудита.
+        current_model_display: Отображаемое имя модели текущего хода
+            (фактическое model_name из models.yaml, а не алиас
+            конфигурации). Пишется в телеметрию (turns.model); пустая
+            строка — нет llm_client или имя не разрешено (тогда в
+            телеметрию уходит алиас из last_model_used). Сбрасывается
+            в начале каждого хода (process_message).
         lock: asyncio.Lock на пользователя (один запрос за раз).
         current_task: Ссылка на фоновую задачу (для /stop).
         last_sqls: Последние выполненные SQL (для контекста, не в history).
         summary: Краткое резюме старого диалога (auto-compact).
         long_term_facts: Задел на долговременную память (пока не используется).
         last_access: time.monotonic() последнего обращения (для TTL).
-        current_turn_id: Короткий uuid-подобный id текущего вопроса (turn).
-            Позволяет сквозную идентификацию одной пользовательской итерации
-            в логах/аудите Agent Loop.
+        current_turn_uid: 18-значный uid текущего вопроса (turn),
+            генерируется app/core/uid_gen.py (unix-время в 1/100 с +
+            счётчик). Это идентификатор хода во всех хранилищах: audit.log
+            (поле ``turn_uid``), ``turns.uid`` телеметрии и ссылка
+            ``turn_feedback.turn_uid``. 0 — ход ещё не начат.
         current_turn_step: Номер шага Agent Loop в рамках текущего turn.
             Сбрасывается в 0 при начале нового вопроса.
         current_turn_sql_count: Количество успешно выполненных SQL
             в рамках текущего turn.
         current_turn_started_at: ISO-время начала обработки текущего вопроса.
+        last_prompt_tokens: Оценка токенов последнего собранного промпта
+            (система+история+вопрос, с поправкой на изображение). Используется
+            командой /tokens; 0 — промпт в этом процессе ещё не собирался.
+        current_turn_usage: Накопленный расход токенов LLM за текущий ход
+            (prompt_tokens/completion_tokens/total_tokens, сумма по всем
+            вызовам chat в agent loop). Сбрасывается при начале нового
+            вопроса; используется телеметрией (app/core/telemetry.py).
+        current_turn_sqls: Успешно выполненные SQL текущего хода (порядок
+            выполнения). Сбрасывается при начале нового вопроса; пишется в
+            телеметрию (колонка sqls) — источник проверенного SQL для
+            одобрения FAQ-примеров (/faq approve).
     """
 
     user_id: str
@@ -46,16 +65,20 @@ class SessionState:
     current_db: str | None = None
     current_model: str | None = None
     last_model_used: str = "none (deterministic)"
+    current_model_display: str = ""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     current_task: asyncio.Task | None = None
     last_sqls: list[str] = field(default_factory=list)
     summary: str = ""
     long_term_facts: list[str] = field(default_factory=list)
     last_access: float = field(default_factory=time.monotonic)
-    current_turn_id: str = ""
+    current_turn_uid: int = 0
     current_turn_step: int = 0
     current_turn_sql_count: int = 0
     current_turn_started_at: str = ""
+    last_prompt_tokens: int = 0
+    current_turn_usage: dict = field(default_factory=dict)
+    current_turn_sqls: list[str] = field(default_factory=list)
 
 
 class SessionStore:
@@ -66,6 +89,7 @@ class SessionStore:
         default_db: str | None = None,
         ttl_sec: int = _DEFAULT_TTL_SEC,
     ) -> None:
+        """Инициализация: словарь состояний, БД по умолчанию, TTL очистки."""
         self._states: dict[str, SessionState] = {}
         self._default_db = default_db
         self._ttl_sec = max(int(ttl_sec), 60)  # не меньше минуты
