@@ -1,7 +1,7 @@
 # tests/test_feedback_store.py
 from __future__ import annotations
 
-dv_file_version = '261223.01'
+dv_file_version = '261225.01'
 """Тесты оценок ответов бота (app/core/feedback_store.py) и их интеграции в engine.
 
 Ключи таблицы turn_feedback — 18-значные uid (app/core/uid_gen.py):
@@ -33,6 +33,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.core.engine import _TURN_META_LIMIT, RepdixEngine
+from app.core.settings import APP_VERSION
 from app.core.feedback_store import (
     build_feedback_report,
     fetch_feedback_report,
@@ -207,6 +208,7 @@ async def test_save_rating_success_upsert_params():
     assert "ON DUPLICATE KEY UPDATE" in sql
     # comment в UPSERT не трогается: повторная оценка сохраняет комментарий.
     assert "comment" not in sql
+    assert "app_version = VALUES(app_version)" in sql
     assert isinstance(params[0], int) and params[0] > 0  # uid оценки
     assert isinstance(params[1], datetime)  # ts
     assert params[2] == TURN_UID_1  # turn_uid — ссылка на turns.uid
@@ -215,6 +217,7 @@ async def test_save_rating_success_upsert_params():
     assert len(params[5]) == 128  # model обрезан
     assert len(params[6]) == 512  # question_preview обрезан
     assert params[7] == "down"
+    assert params[8] == APP_VERSION
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,5 @@
 # tests/test_restrictions_guard.py
-dv_file_version = '261223.01'
+dv_file_version = '261224.01'
 """Тесты для app.core.restrictions_guard (фильтр ограничений данных в SQL)."""
 
 import pytest

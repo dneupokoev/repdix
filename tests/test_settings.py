@@ -1,7 +1,7 @@
 # tests/test_settings.py
 from __future__ import annotations
 
-dv_file_version = '261223.02'
+dv_file_version = '261225.01'
 """Тесты настроек проекта (app/core/settings.py: PROMPTS/ENGINE/FAQ).
 
 Покрытие (живые БД и сеть не используются):
@@ -16,7 +16,8 @@ dv_file_version = '261223.02'
 - реальные константы settings.py согласованы с fallback-значениями
   app/core/engine.py и app/core/faq_store.py (иначе правка настроек
   молча меняла бы поведение);
-- синглтон get_settings().
+- синглтон get_settings();
+- единая версия приложения APP_VERSION (формат YYMMDD.NN).
 """
 
 import logging
@@ -222,3 +223,15 @@ class TestBasePromptIntegration:
     def test_build_base_prompt_rejects_non_mysql(self) -> None:
         with pytest.raises(ValueError):
             engine_module._build_base_prompt("postgres")
+
+
+class TestAppVersion:
+    """Единая версия приложения APP_VERSION."""
+
+    def test_app_version_format(self) -> None:
+        """APP_VERSION в формате YYMMDD.NN (как dv_file_version)."""
+        assert re.fullmatch(r"\d{6}\.\d{2}", settings_module.APP_VERSION)
+
+    def test_app_version_importable(self) -> None:
+        from app.core.settings import APP_VERSION
+        assert APP_VERSION == settings_module.APP_VERSION

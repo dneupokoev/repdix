@@ -1,5 +1,5 @@
 # tests/test_telegram_restrictions_ui.py
-dv_file_version = '261223.01'
+dv_file_version = '261225.01'
 """Тесты UI ограничений данных в telegram_adapter.
 
 Покрытие (живые БД и сеть не используются, конфиг ограничений
@@ -363,6 +363,7 @@ class TestResKeyboards:
             ),
             adapter._build_res_values_keyboard(
                 _snapshot(), {"sample_field": ["Москва"]}, 0, 1, 2, "adm_res_",
+                done_label="💾 Сохранить",
             ),
         )
         for kb in keyboards:
@@ -397,6 +398,32 @@ class TestResKeyboards:
         assert "arole_r_none_0" in datas
         assert "arole_r_ov" in datas
         assert "arole_r_v_0_8" in datas
+
+    def test_values_keyboard_done_button_and_label(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """На экране значений есть кнопка сохранения (выбор не теряется)."""
+        _patch_config(monkeypatch, _make_config())
+        adapter = _make_adapter(_RecordingUserManager(["111"]))
+
+        kb_admin = adapter._build_res_values_keyboard(
+            _snapshot(), {"sample_field": ["Москва"]}, 0, 0, 2, "adm_res_",
+            done_label="💾 Сохранить",
+        )
+        kb_approval = adapter._build_res_values_keyboard(
+            _snapshot(), {"sample_field": ["Москва"]}, 0, 0, 2, "arole_r_",
+            done_label="💾 Применить",
+        )
+
+        assert "adm_res_done" in _all_callbacks(kb_admin)
+        assert "adm_res_ov" in _all_callbacks(kb_admin)
+        assert "arole_r_done" in _all_callbacks(kb_approval)
+        labels = [
+            b.text for row in kb_admin.inline_keyboard for b in row
+        ]
+        assert "💾 Сохранить" in labels
+        # «Назад» явно ведёт к списку полей, а не «сохраняет».
+        assert "◀ К полям" in labels
 
 
 # ----------------------------------------------------------------------
@@ -478,6 +505,29 @@ class TestApprovalRestrictionsStep:
         assert "Выбор ролей" not in text  # это не экран ролей...
         assert "Выбрано: 1" in text  # ...а экран ролей с футером ограничений
         assert "Филиал / центр: Москва" in text
+        cb.answer.assert_awaited_with("Ограничения сохранены.")
+
+    @pytest.mark.asyncio
+    async def test_apply_directly_from_values_screen(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """«Применить» с экрана значений возвращает к ролям с итогом выбора."""
+        _patch_config(monkeypatch, _make_config())
+        adapter = _make_adapter(_RecordingUserManager(["111"]))
+        cb = _callback("arole_r_done")
+        state = _wizard_state(
+            res_active=True,
+            res_fields=_snapshot(),
+            res_selected={"sample_field": ["Москва"]},
+            res_field=0,
+            res_page=0,
+        )
+
+        await adapter.handle_role_choice(cb, state)
+
+        state.update_data.assert_any_await(res_field=-1, res_page=0)
+        text = _edited_text(cb)
+        assert "Ограничения данных: Филиал / центр: Москва" in text
         cb.answer.assert_awaited_with("Ограничения сохранены.")
 
     @pytest.mark.asyncio
@@ -684,6 +734,37 @@ class TestAdminResEditor:
         # Карточка пользователя показана снова, с ограничениями.
         assert "Филиал / центр: Москва" in _edited_text(cb)
         cb.answer.assert_awaited_with("Ограничения сохранены.")
+
+    @pytest.mark.asyncio
+    async def test_save_directly_from_values_screen(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """«Сохранить» с экрана выбора значений сразу пишет users.yaml."""
+        monkeypatch.setenv("ADMIN_USERS", "111")
+        _patch_config(monkeypatch, _make_config())
+        yaml_path = _users_yaml(tmp_path)
+        um = UserManager(users_yaml_path=str(yaml_path))
+        adapter = _make_adapter(um)
+
+        state = AsyncMock()
+        state.get_data.return_value = {
+            "target_user_id": "222",
+            "res_fields": _snapshot(),
+            "res_selected": {"sample_field": ["Москва"]},
+            "res_field": 0,
+            "res_page": 0,
+            "user_data": um.get_user("222"),
+        }
+        # На экране значений нажали кнопку сохранения (callback adm_res_done).
+        cb = _callback("adm_res_done")
+
+        await adapter.handle_admin_callback(cb, state)
+
+        saved = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        record = next(u for u in saved["users"] if str(u["id"]) == "222")
+        assert record["meta"]["restrictions"] == {"sample_field": ["Москва"]}
+        assert um.get_restriction_scope("222") == {"sample_field": ["Москва"]}
+        assert "Филиал / центр: Москва" in _edited_text(cb)
 
     @pytest.mark.asyncio
     async def test_save_empty_clears_restrictions(

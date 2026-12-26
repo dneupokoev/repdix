@@ -27,8 +27,8 @@
 ## 🚀 Как попробовать за 5 минут
 
 1. Клонируйте репозиторий: `git clone https://github.com/dneupokoev/repdix.git`
-2. Настройте `.env` и `config/*.yaml` (примеры в репо). `docker/config/` и `docker/dockerfiles/` в git **не входят** — скопируйте их в `docker/` вручную
-3. Подготовьте сборочный контекст: `./docker_update.sh` (сгенерирует `docker/app/`, `docker/requirements.txt`, обновит `docker/README.md`; заодно справочно проверит состояние миграций БД телеметрии)
+2. Настройте `.env` и `config/*.yaml` (примеры в репо). Файлы сборки лежат в `for_docker/`; прод-специфичные `for_docker/.env`, `for_docker/config/` и `for_docker/dockerfiles/` в git **не входят** — скопируйте их в `for_docker/` вручную (шаблон окружения — `for_docker/.env.example`)
+3. Подготовьте папку развёртывания: `./docker_update.sh` (развернёт бандл `for_docker/` в `docker/`, сгенерирует `docker/app/`, `docker/requirements.txt`, обновит `docker/README.md`; существующий `docker/config/users.yaml`, изменённый ботом в рантайме, сохраняется и шаблоном бандла не перезаписывается; заодно справочно проверит состояние миграций БД телеметрии)
 4. Запустите: `./docker/docker_build.sh` (или `docker compose -f docker/compose.yaml up -d --build`)
 5. Отправьте боту вопрос: *"Покажи топ-5 клиентов по выручке за март"*
 
@@ -102,8 +102,8 @@ repdix/
 │   │   │                       # (sqlglot AST): подзапрос field IN (...) на каждую
 │   │   │                       # таблицу со scope-колонками; fail-closed
 │   │   ├── restrictions_registry.py # реестр «есть ли колонка» по information_schema
-│   │   │                       # (кэш по mtime, полный рефреш + точечные запросы);
-│   │   │                       # None —fail-closed
+│   │   │                       # (кэш по TTL restrictions_registry_ttl_sec, полный
+│   │   │                       # рефреш + точечные запросы); None — fail-closed
 │   │   ├── session.py          # SessionState (история, lock, current_task, last_sqls,
 │   │   │                       # summary, long_term_facts, current_turn_uid/step/sql_count)
 │   │   │                       # + SessionStore с TTL и фоновой очисткой
@@ -147,17 +147,28 @@ repdix/
 │   ├── databases.yaml          # шаблоны подключений к целевым БД (${VAR} из .env)
 │   ├── models.yaml             # шаблоны моделей LLM (temperature, context_length,
 │   │                           # max_tokens, supports_tools)
-│   ├── relations.yaml          # описание связей (для JOIN)
+│   ├── relations.yaml          # описание связей (для JOIN; локальный, НЕ КОММИТИТЬ)
 │   ├── relations.yaml.example  # пример relations.yaml (отслеживается git)
 │   ├── users.yaml              # список пользователей, ролей и статусов (НЕ КОММИТИТЬ)
 │   ├── roles.yaml              # описание ролей и прав (RBAC), включая sql_executor
+│   │                           # (локальный, НЕ КОММИТИТЬ)
 │   ├── restrictions.yaml       # ограничения доступа к данным: поля/описания/значения
 │   │                           # (локальный, НЕ КОММИТИТЬ; шаблон — restrictions.yaml.example)
 │   ├── restrictions.yaml.example # шаблон config/restrictions.yaml (отслеживается git)
 │   └── help.md                 # справка /help
+├── migrations/                 # версионированные SQL-миграции схемы телеметрии (VNNN__*.sql)
+├── for_docker/                 # бандл сборки: compose.yaml (redis + app), docker_build.sh, dockerfiles/, .env.example; docker_update.sh разворачивает его в docker/ (не в git)
 ├── data/                       # локальные рантайм-данные (в контейнер не монтируются; docker использует docker/data, НЕ КОММИТИТЬ)
 ├── tests/                      # pytest (файлы test_*.py; см. раздел 10)
 ├── logs/                       # audit.log, security.log, manual_sql.log (ротация, НЕ КОММИТИТЬ)
+├── prj_start.sh                # локальный запуск (python -m app.main из корня)
+├── env_sync.sh                 # проверка ключей .env и утечек секретов
+├── docker_update.sh            # разворачивает for_docker/ + app/ + README в docker/
+├── ensure_file_headers.sh      # заголовок # <путь> в .py-файлах
+├── db_migrate.py               # раннер миграций схемы телеметрии
+├── backfill_question_norm.py   # ручной бэкфилл turns.question_norm
+├── db_analysis_indexes.sql     # идемпотентные индексы для аналитической БД db_analysis
+├── LICENSE.md, CHANGELOG.md, Pipfile, Pipfile.lock, repdix.png
 ├── .env                        # секреты (НЕ КОММИТИТЬ)
 └── .gitignore
 ```
@@ -168,7 +179,8 @@ repdix/
   применяются), предсказуемый выбор адаптера (`telegram` или `cli`), диагностика выбора в логах, корректное завершение (`_shutdown`: остановка cleanup-таска,
   отмена сессий, закрытие пулов БД/LLM/Redis/адаптера, сброс очереди телеметрии). **Метки старта и стопа:** `_log_startup_banner` пишет
   `REPDIX START | version=... | started_at=... | pid=...` сразу после настройки логирования, а `_shutdown` пишет `REPDIX STOP | version=... | stopped_at=...` —
-  это позволяет однозначно определить, что контейнер пересоздался именно с новой версией, а не просто перезапустился. `_env_int` — безопасный парсинг
+  это позволяет однозначно определить, что контейнер пересоздался именно с новой версией, а не просто перезапустился. `version` в обеих метках и в
+  `audit.log` (`type=startup`/`shutdown`) — единая `APP_VERSION` из `app/core/settings.py`. `_env_int` — безопасный парсинг
   `LOG_MAX_BYTES`/`LOG_BACKUP_COUNT`/`SECURITY_LOG_*`.
 - `app/core/engine.py` — Agent Loop, вызовы инструментов, проверки RBAC, вызов `sql_complexity.check_complexity` перед выполнением SQL, сборка системного
   промпта, динамическая схема БД, авто-сжатие истории, управление памятью, авто-развёртывание `SELECT *` в разрешённые поля, безопасное чтение `user_id` и
@@ -184,7 +196,8 @@ repdix/
   цельный ответ. **Хронология:** в начале `process_message` генерируется `turn_uid` (18-значный uid из `uid_gen.py`), а каждый SQL и финальный ответ логируются
   с полями `turn_uid`, `user_id`,
   `chat_id`, `step`, `sql_count`, `steps_used`, `duration_sec`, что позволяет восстановить полный ход запроса.
-- `app/core/settings.py` — промпты LLM и не-секретные настройки (пороги, лимиты, словари подсказок) как Python-константы: `PROMPTS` / `ENGINE` / `FAQ`.
+- `app/core/settings.py` — промпты LLM и не-секретные настройки (пороги, лимиты, словари подсказок) как Python-константы: `PROMPTS` / `ENGINE` / `FAQ`,
+  а также единая версия приложения `APP_VERSION` (формат `YYMMDD.NN`; показывается в Telegram/CLI и пишется в телеметрию/аудит).
   Правка — правка файла и перезапуск процесса (горячего подхвата нет — сознательное решение). Доступ — класс `Settings` + синглтон `get_settings()`:
   `prompt()` — fail-fast (отсутствующий или пустой промпт — явный `KeyError`, а не тихая подмена); `get_int/get_float/get_list/get_dict` — при
   отсутствующем ключе или неверном типе возвращают default из вызова (константы `engine.py`/`faq_store.py`) с WARNING. Секреты не выносятся — они
@@ -238,7 +251,9 @@ repdix/
   (`question_norm` — sha256-хеш `normalize_question` + версия правил `question_norm_ver`; детерминированный `GROUP BY`
   без пересчёта нормализации по всей истории; старые строки догоняет ручной батчевый `backfill_question_norm.py`,
   автоматического бэкфилла при старте нет), статус, шаги/SQL, длительность, токены
-  (сумма `usage` по всем вызовам LLM за ход) и SQL хода (колонка `sqls`, JSON-список — источник проверенного SQL для `/faq approve`). Запись через очередь
+  (сумма `usage` по всем вызовам LLM за ход), SQL хода (колонка `sqls`, JSON-список — источник проверенного SQL для `/faq approve`) и версия
+  приложения (`app_version` — единая `APP_VERSION`; NULL — история до введения колонки). Та же колонка `app_version` пишется в `turn_feedback`,
+  `faq_actions` и `sql_errors` (миграция для существующих БД — `migrations/V002__app_version_columns.sql`). Запись через очередь
   в памяти и фоновый асинхронный писатель, event loop не блокируется; fail-soft: при отсутствии конфигурации/подключении или любой ошибке телеметрия
   отключается/отбрасывает записи с WARNING, бот продолжает работать. Полные тексты вопросов/ответов дублируются и в `audit.log` (аудиторский формат);
   это **внутренняя** телеметрия, а не целевая аналитическая БД (LLM к ней не обращается, RBAC её не касается).
@@ -250,9 +265,10 @@ repdix/
    идентификатором хода (связывает `audit.log` и оценки), в `turn_feedback` — ссылка `turn_uid` на
    `turns.uid` (UNIQUE `(turn_uid, user_id)`; NULL — осиротевшие оценки), в `faq_examples` — собственный
    uid примера. Для баз со старой схемы (`id AUTO_INCREMENT` + `turn_id VARCHAR`) при `start()`
-   выполняется только диагностика (`_check_schema_current`: ERROR + подсказка), а перенос данных —
-   разовый скрипт `migrate_uid_schema.py` в корне (копия `*_new` с новыми uid → атомарный
-   `RENAME TABLE`; старые таблицы сохраняются как `*_old`).
+   выполняется только диагностика (`_check_schema_current`: ERROR + подсказка), а перенос данных
+   выполнялся разовым скриптом `migrate_uid_schema.py` (копия `*_new` с новыми uid → атомарный
+   `RENAME TABLE`; старые таблицы сохранялись как `*_old`); скрипт отработал и удалён из
+   репозитория — при необходимости восстановите его из истории git.
 - `app/core/faq_report.py` — отчёт по частым вопросам (`/faq [дней]`, только админ): асинхронно читает `turns` из пула телеметрии
   (`fetch_question_rows(pool, days)`; читается также `turns.uid` — идентификатор хода), нормализует
   вопросы (`normalize_question`: нижний регистр, числа/даты → `#`, пунктуация удалена) и группирует (`rank_groups` — используется и для `/faq approve`;
@@ -270,7 +286,8 @@ repdix/
   approve той же группы обновляет пример); `/faq list` / `/faq drop <№>` — просмотр и удаление. При сборке промпта engine инъектирует в системный промпт
   до 3 самых похожих примеров (`find_similar_faq`: overlap coefficient нормализованных токенов, порог 0.5; кэш в памяти процесса, TTL 60 с). Наблюдаемость матчинга: `describe_faq_matches` отдаёт те же пары с контекстом для журнала `faq_actions` (`overlap`, `threshold`, нормализованные ключи вопроса/кандидата — без дублирования нормализации); точек вызова в текущем UX нет (подтверждений матчинга нет — хелпер готов к подключению). Ошибки БД —
   graceful degradation (чтение — пустой список, запись — атомарная транзакция DELETE + INSERT с rollback при сбое; бот работает). Разовый перенос старых
-  Redis-ключей `repdix:faq` — скрипт `migrate_faq_to_mysql.py` в корне.
+  Redis-ключей `repdix:faq` выполнялся скриптом `migrate_faq_to_mysql.py`; он отработал и удалён из
+  репозитория (при необходимости — из истории git).
 - `app/core/faq_journal.py` — журнал действий по `/faq` и разметка матчинга в MySQL (таблица `db_repdix.faq_actions`, тот же пул телеметрии, append-only).
   Единственный сигнал, который нельзя восстановить задним числом: метки «какие пары люди считают похожими» рождаются только в момент действия админа.
   Типы: `approve` (одобрение группы — встроено в `/faq approve`: кто, какую группу, добавление/обновление), `merge`/`split` (ручное объединение/разъединение
@@ -298,7 +315,8 @@ repdix/
   иметь доступ к `/sql`. Разблокировка **не** восстанавливает роли автоматически — админ назначает заново. **Ограничения данных** (`meta.restrictions`):
   `approve_user(restrictions=...)` — None не трогает ограничения, пустой dict снимает; `set_user_restrictions` (админ-панель `/users`);
   `get_restriction_scope` — непустой dict или None (источник для фильтра движка).
-- `app/core/manual_sql_audit.py` — аудит ручных `/sql`-вызовов в отдельный `logs/manual_sql.log` (полный SQL, `user_id`, `db_name`, длительность, результат).
+- `app/core/manual_sql_audit.py` — аудит ручных `/sql`-вызовов в отдельный `logs/manual_sql.log` (полный SQL, `user_id`, `db_name`, длительность, результат,
+  `app_version`).
   Ограничений на сложность `/sql` нет — см. раздел 9. Ротация: `LOG_MAX_BYTES`/`LOG_BACKUP_COUNT`. При ошибке открытия файла — graceful degradation (WARNING,
   аудит отключён).
 - `app/interfaces/base.py` — абстрактные интерфейсы сообщений (`ChatMessage`) и ответов (`ChatResponse`, включая `reply_markup`).
@@ -307,7 +325,8 @@ repdix/
   дописываются в конец), санитайзер HTML (`sanitize_telegram_html`: безопасные теги сохраняются, опасные экранируются; для `<a>` разрешены только `http(s)://` и
   `tg://`), отправка статусов с HTML-разметкой, кнопки управления памятью, `/stop`, модерация, админ-панель `/users` (только env-админы). **Ограничения данных**
   (`meta.restrictions`): шаг «🔒 Ограничения данных» в мастере одобрения заявки (`arole_restrictions`/`arole_r_*`) и редактор в админ-панели
-  (`adm_user_res_*`/`adm_res_*`; общий обработчик `_handle_res_choice`): обзор полей, выбор значений с пагинацией, сброс; поля/описания/значения — из
+  (`adm_user_res_*`/`adm_res_*`; общий обработчик `_handle_res_choice`): обзор полей, выбор значений с пагинацией, сброс, кнопка
+  «💾 Сохранить»/«💾 Применить» прямо на экране значений (чтобы выбор не терялся); поля/описания/значения — из
   `config/restrictions.yaml` (`load_restrictions`), в коде не захардкожены; `approve_user` получает `restrictions=` только после прохождения шага.
   **Порядок обработки
   ответа:** `sanitize_telegram_html` (внутри — балансировка тегов) → отправка с `parse_mode=HTML` (в `_answer_html`, для каждой части); при отказе Telegram
@@ -479,13 +498,29 @@ SET GLOBAL log_queries_not_using_indexes = 'ON';
 
 **Правила миграций** (подробно — в docstring `db_migrate.py`):
 
-- только аддитивные и forward-only: откат (down) не поддерживается; деструктивные переезды (прецедент `migrate_uid_schema.py`) — отдельные ревью-скрипты;
+- только аддитивные и forward-only: откат (down) не поддерживается; деструктивные переезды (прецедент — отработавший разовый скрипт uid-миграции, удалён из репозитория) — отдельные ревью-скрипты;
 - DDL в MySQL **не транзакционный**: при сбое посередине миграция не отмечается применённой — исправь текст и запусти заново; внутри файла по возможности
   делай инструкции идемпотентными (`CREATE TABLE/INDEX IF NOT EXISTS`);
 - **файл после применения не редактировать**: checksum фиксируется в `schema_migrations`, расхождение — ошибка раннера;
 - fresh-БД, созданная приложением (`start()` сразу даёт актуальную схему), раннером не прогоняется: `--mark-applied` по всем версиям либо не запускать;
 - бэкфиллы, которым нужен Python (например, sha256-нормализация — `backfill_question_norm.py`), остаются отдельными разовыми скриптами; миграция-DDL
   ссылается на них комментарием.
+
+### 4.4. 📇 Индексы аналитической БД (`db_analysis`)
+
+Аналитические таблицы `db_analysis` (источник данных для запросов бота) живут отдельно от схемы телеметрии и раннером `db_migrate.py` не управляются. Их
+индексы добавляет идемпотентный скрипт `db_analysis_indexes.sql`: перед каждым `ALTER TABLE ... ADD INDEX` проверяется наличие индекса в
+`information_schema.statistics`, DDL выполняется онлайн (`ALGORITHM=INPLACE, LOCK=NONE`). Запуск — под пользователем БД с правом `ALTER` на `db_analysis`
+(учётка бота `repdix_ro` только читает):
+
+```bash
+mysql -h <host> -P 3306 -u <admin_user> -p db_analysis < db_analysis_indexes.sql
+```
+
+Скрипт закрывает тяжёлые срезы по `center_name` + `appointment_date`/`month_label`/`appointment_year`/`appointment_month`/`year_week` в
+`pbi_appointments_nomenclature` (~0,9 млн строк) и фильтры по `reason_date`/`campaign_city` в `pbi_not_recording_reasons_daily` (~283 тыс. строк). После
+применения проверить план: `EXPLAIN` для запроса с `center_name IN (...) AND appointment_date = ...` должен показывать `type=range/ref` и использование
+соответствующего индекса вместо `type=ALL`.
 
 ## 🧠 5. Работа с моделями и AI-Агент
 
@@ -656,7 +691,7 @@ HTML-тегов и схлопывается в одну строку (стату
 
 При старте `.env` загружается **до** `_setup_logging()` (`load_dotenv(override=False)` → `_setup_logging()`), поэтому `LOG_MAX_BYTES`/`SECURITY_LOG_*` из `.env`
 применяются. Выбранный адаптер (`telegram`/`cli`) и причина выбора пишутся в лог. В `docker logs` (или консоли) первой содержательной строкой будет
-`REPDIX START | version=...`, а при остановке — `REPDIX STOP | version=...`.
+`REPDIX START | version=...`, а при остановке — `REPDIX STOP | version=...` (версия — единая `APP_VERSION` из `app/core/settings.py`).
 
 **⚠️ Важно про CLI и `pipenv run`:** `pipenv run` загружает `.env` раньше, чем `main()`, и **перезаписывает** env-переменные из командной строки. Поэтому
 `ADAPTER=cli pipenv run python -m app.main` запустит **Telegram** (если в `.env` `ADAPTER=telegram`), а не CLI. Диагностика в `_build_adapter` предупредит об
@@ -687,7 +722,7 @@ ADAPTER=telegram            # или cli
 ADMIN_USERS=123456789,987654321
 
 # CLI (для отладки без Telegram)
-CLI_USER_ID=412719813       # ID админа из ADMIN_USERS — иначе RBAC заблокирует всё
+CLI_USER_ID=<admin_id>      # ID админа из ADMIN_USERS — иначе RBAC заблокирует всё
 
 # LLM (DeepSeek через OpenCode Zen)
 LLM_TOOL_URL=https://opencode.ai/inference/openai/v1
@@ -749,13 +784,17 @@ SECURITY_LOG_BACKUP_COUNT=5
 конфиг: **правка = правка файла + перезапуск процесса** (горячего подхвата нет — сознательное решение). **Секреты сюда не выносятся** — токены и пароли
 остаются в `.env` и подставляются в `config/models.yaml` / `config/databases.yaml` через `${VAR}`.
 
-Три константы-секции:
+Три константы-секции и единая версия приложения:
 
 - `PROMPTS` — все промпты LLM: фрагменты системного промпта (`base_prompt_*`), инструкции сжатия истории (`compact_new`/`compact_update`), блок курируемых
   FAQ-примеров, контекстные инъекции (дата, резюме, долгосрочная память, последние SQL), описания инструментов (`tool_*`);
 - `ENGINE` — числовые настройки ядра: пороги сжатия/обрезки контекста (`auto_compact_ratio`, `overflow_ratio`), оценка токенов (`chars_per_token`,
   `image_tokens_estimate`), лимиты (история поиска схем, кэш FAQ, метаданные ходов), маркеры и словари подсказок;
-- `FAQ` — порог похожести при подборе FAQ-примеров (`min_similarity`).
+- `FAQ` — порог похожести при подборе FAQ-примеров (`min_similarity`);
+- `APP_VERSION` — единая версия приложения в формате `YYMMDD.NN` (как `dv_file_version` в заголовках модулей; при релизе — дата дня и
+  порядковый номер сборки). Отображается в Telegram (`/start`, `/settings`, `/help`) и в стартовом баннере CLI; пишется в `audit.log`
+  (`startup`/`shutdown`, ходы, SQL-аудит, `select_star_expanded`), `logs/manual_sql.log` и колонки `app_version` таблиц телеметрии
+  (`turns`, `turn_feedback`, `faq_actions`, `sql_errors`; NULL — история до введения колонки).
 
 Доступ — класс `Settings` / синглтон `get_settings()`; точки вызова в `engine.py`/`faq_store.py`. Правила:
 
@@ -832,11 +871,13 @@ users:
       - sql_executor   # ← только надёжным пользователям
 ```
 
-### 8.7. `config/help.md` — обновлённая справка
+### 8.7. `config/help.md` — справка `/help`
 
 `/help` читает файл `config/help.md` и **показывает только команды, доступные пользователю**: фильтр `engine._filter_help_by_access`
 скрывает строки, упоминающие ограниченные команды, если у пользователя нет прав на них. Файл — чистый текст,
 **маркеры доступа не используются** (префиксы `[admin]`/`[sql_executor]`/`[env-admin]` удалены).
+Примеры вопросов в справке — естественные бизнес-вопросы (продажи, выручка, записи клиентов), без инструкций про имена таблиц и схем:
+пользователю не нужно знать структуру БД.
 
 Единый источник истины по доступу к командам — карта **`COMMAND_ACCESS`** в `app/core/user_manager.py`:
 команда → кортеж ключей доступа (OR-семантика — достаточно любого ключа):
@@ -910,7 +951,7 @@ exclude_tables: []              # "schema.table" (нижний регистр) �
   `current_task` между процессами не переносимы, поэтому после рестарта незавершённый запрос не «докручивается», а `/stop` не может отменить задачу, запущенную
   до рестарта. **Если станет проблемой:** полная сериализация сессии.
 - **`databases.yaml` без hot-reload:** пулы соединений создаются один раз при старте. Смена хоста/пароля/`readonly`/`init_statements` требует перезапуска.
-  Остальные конфиги перечитываются «на лету»: `models.yaml`, `roles.yaml`, `users.yaml` — по mtime; `relations.yaml` и `help.md` — читаются при каждом
+  Остальные конфиги перечитываются «на лету»: `models.yaml`, `roles.yaml`, `users.yaml`, `restrictions.yaml` — по mtime; `relations.yaml` и `help.md` — читаются при каждом
   запросе. **Если станет проблемой:** `SIGHUP`-хендлер, который пересоздаёт пулы.
 
 ### 9.2. Известные ограничения и TODO
@@ -990,15 +1031,26 @@ exclude_tables: []              # "schema.table" (нижний регистр) �
 - **Telegram-адаптер:** `_split_long_text` (не внутри HTML-тегов), `sanitize_telegram_html` (`<script>` экранируется, безопасные теги сохраняются, `javascript:`
   отсекается), `_balance_html_tags` (недостающие закрывающие дописываются, лишние удаляются),
   троттлинг статусов (`STATUS_MIN_INTERVAL_SEC`).
-- **Пользователи:** `_save_users_yaml` вызывает `fsync`, `OSError` не ломает запись; `reject_user`/`toggle_user_active` очищают `roles` при блокировке.
-- **Аудит `/sql`:** успех и ошибка пишутся в `manual_sql.log`.
+- **Пользователи:** `_save_users_yaml` вызывает `fsync`, `OSError` не ломает запись; `reject_user`/`toggle_user_active` очищают `roles` при блокировке;
+  уведомление админов об одобрении с ролями (`tests/test_telegram_approval_notify.py`).
+- **Ограничения данных:** `tests/test_restrictions_config.py` (загрузка конфига, кэш по mtime, пустой/битый файл), `tests/test_restrictions_guard.py`
+  (встраивание фильтра `field IN (...)`, JOIN/CTE/UNION/подзапросы, `exclude_tables`, fail-closed), `tests/test_restrictions_registry.py` (кэш по TTL,
+  точечные запросы, ошибка БД → `None`), `tests/test_engine_restrictions.py` (единая точка `_apply_restrictions_filter` для LLM-ветки и `/sql`),
+  `tests/test_telegram_restrictions_ui.py` (шаг мастера одобрения и редактор в админ-панели).
+- **Телеметрия, FAQ и отчёты:** `tests/test_telemetry.py` (uid-схема, очередь, DDL), `tests/test_uid_gen.py`, `tests/test_faq_store.py`,
+  `tests/test_faq_report.py` (нормализация, группировка, счётчики `faq_actions`), `tests/test_faq_journal.py`, `tests/test_feedback_store.py`
+  (UPSERT оценки, отчёт `/feedback`), `tests/test_sql_error_store.py` (классификация ошибок, отчёт `/errors`), `tests/test_backfill_question_norm.py`,
+  `tests/test_db_migrate.py`.
+- **Единая версия приложения:** `tests/test_app_version.py` (формат `APP_VERSION`, отображение в Telegram/CLI/`/settings`/`/help`, запись в
+  `audit.log` и телеметрию, структура миграции `V002__app_version_columns.sql`).
+- **Аудит `/sql`:** успех и ошибка пишутся в `manual_sql.log` (включая `app_version`).
 - **Форматирование SQL:** пусто, одна строка, много колонок, обрезка.
 - **Технический фильтр:** `is_technical`, `is_technical_qualified`, env-префиксы.
 - **`_env_int`:** invalid → default + WARNING, zero/negative → minimum, empty → default.
 - **Логирование при старте:** `tests/test_main_logging.py` — `load_dotenv` до `_setup_logging` (иначе `LOG_MAX_BYTES` из `.env` не применяется), а также метки
   `REPDIX START`/`REPDIX STOP` с версией.
 
-Запуск: `pytest -v`.
+Запуск: `pipenv run pytest -v`.
 
 ## 📋 11. Лицензия и контакты
 

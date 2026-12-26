@@ -1,7 +1,7 @@
 # tests/test_sql_error_store.py
 from __future__ import annotations
 
-dv_file_version = '261207.01'
+dv_file_version = '261225.01'
 """Тесты журнала падения SQL-запросов (app/core/sql_error_store.py) и
 их интеграции в engine.
 
@@ -32,6 +32,7 @@ import aiomysql
 import pytest
 
 from app.core.engine import RepdixEngine
+from app.core.settings import APP_VERSION
 from app.core.sql_error_store import (
     _ERROR_TEXT_LIMIT,
     _SQL_TEXT_LIMIT,
@@ -141,7 +142,7 @@ async def test_log_sql_error_insert_params():
     assert sql_text.startswith("INSERT INTO sql_errors")
     # Порядок: uid, ts, turn_uid, user_id, chat_id, platform, bot_id,
     # model, db_name, source, step, sql_text, error_type, error_text,
-    # duration_ms.
+    # duration_ms, app_version.
     assert isinstance(params[0], int) and params[0] > 0
     assert isinstance(params[1], datetime)
     assert params[2] == TURN_UID  # str → int
@@ -157,6 +158,7 @@ async def test_log_sql_error_insert_params():
     assert params[12] == ERROR_TYPE_TIMEOUT
     assert params[13] == "Query timeout exceeded"
     assert params[14] == 1500.5
+    assert params[15] == APP_VERSION
 
 
 @pytest.mark.asyncio

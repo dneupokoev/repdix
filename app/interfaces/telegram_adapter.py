@@ -1,5 +1,5 @@
 # app/interfaces/telegram_adapter.py
-dv_file_version = '261223.04'
+dv_file_version = '261226.01'
 """Telegram-адаптер на aiogram 3
 
 Оценка ответов (кнопки 👍/👎 под итоговым анализом): callback'и rate_*/
@@ -40,6 +40,7 @@ from aiogram.types import (
 
 from app.core.engine import RepdixEngine
 from app.core.restrictions_config import load_restrictions
+from app.core.settings import APP_VERSION
 from app.core.user_manager import command_allowed
 from app.interfaces.base import BaseChatInterface, ChatMessage, ChatResponse
 
@@ -415,21 +416,21 @@ class TelegramAdapter(BaseChatInterface):
     async def _refresh_admin_commands(self) -> None:
         """Устанавливает меню команд: базовое — всем, расширенное — env-админам."""
         public_commands = [
-            BotCommand(command="start", description="Запустить бота / Регистрация"),
-            BotCommand(command="help", description="Справка по всем командам"),
+            BotCommand(command="start", description="Начать работу / регистрация"),
+            BotCommand(command="help", description="Справка по командам"),
             BotCommand(command="stop", description="Остановить текущий анализ"),
-            BotCommand(command="history", description="Показать историю диалога"),
-            BotCommand(command="compact", description="Сжать историю (очистить контекст)"),
-            BotCommand(command="tokens", description="Показать расход токенов контекста"),
-            BotCommand(command="clear", description="Полностью очистить историю"),
-            BotCommand(command="settings", description="Текущие настройки (БД, модель, лимиты)"),
+            BotCommand(command="history", description="История диалога"),
+            BotCommand(command="compact", description="Сжать историю"),
+            BotCommand(command="tokens", description="Расход токенов контекста"),
+            BotCommand(command="clear", description="Очистить историю"),
+            BotCommand(command="settings", description="Настройки и доступные данные"),
             BotCommand(command="remember", description="Запомнить факт"),
-            BotCommand(command="memory", description="Показать память"),
-            BotCommand(command="forget", description="Удалить факт"),
-            BotCommand(command="reset", description="Полный сброс"),
+            BotCommand(command="memory", description="Что я помню"),
+            BotCommand(command="forget", description="Удалить факт из памяти"),
+            BotCommand(command="reset", description="Сбросить историю и память"),
         ]
         admin_commands = public_commands + [
-            BotCommand(command="users", description="Управление пользователями"),
+            BotCommand(command="users", description="Пользователи и доступы"),
         ]
 
         # 1. Базовый набор для всех
@@ -592,25 +593,41 @@ class TelegramAdapter(BaseChatInterface):
                 logger.warning("Не удалось обновить профиль %s: %s", user_id, e)
 
         if is_admin:
-            await message.answer("👑 Привет, Администратор! AI-аналитик готов к работе.")
+            await message.answer(
+                "👑 Привет, Администратор! Я ваш AI-аналитик: спросите, "
+                "что происходит с продажами, выручкой или клиентами, — "
+                "разберусь в данных и подскажу, что делать.\n"
+                f"Версия: {APP_VERSION}"
+            )
             if state is not None:
                 await state.clear()
             return
 
         if is_active:
-            await message.answer("👋 С возвращением! Вы можете задавать вопросы.")
+            await message.answer(
+                "👋 С возвращением! Задайте вопрос о данных своими словами — "
+                "я разберусь и подготовлю выводы.\n"
+                f"Версия: {APP_VERSION}"
+            )
             if state is not None:
                 await state.clear()
             return
 
         if await asyncio.to_thread(self.user_manager.get_user, user_id):
-            await message.answer("⏳ Ваша заявка на рассмотрении у администратора.")
+            await message.answer(
+                "⏳ Ваша заявка на рассмотрении у администратора. "
+                "Мы сообщим, когда доступ откроют.\n"
+                f"Версия: {APP_VERSION}"
+            )
             if state is not None:
                 await state.clear()
             return
 
         await message.answer(
-            "👋 Привет! Я AI-аналитик. Для доступа к базе данных мне нужно знать, кто вы.\n\n"
+            "👋 Привет! Я AI-аналитик — помогу разобраться в ваших данных "
+            "и ответить на вопросы о показателях. Чтобы открыть доступ, "
+            "расскажите немного о себе.\n\n"
+            f"Версия: {APP_VERSION}\n\n"
             "Напишите ваше **ФИО**:",
             parse_mode=None,
         )
@@ -655,7 +672,10 @@ class TelegramAdapter(BaseChatInterface):
             await message.answer("⚠️ Пожалуйста, укажите вашу настоящую Фамилию и Имя (например: Иванов Иван).")
             return
         await state.update_data(full_name=name)
-        await message.answer("Отлично. Теперь напишите ваш **Отдел / Должность**:", parse_mode=None)
+        await message.answer(
+            "Отлично. Теперь напишите ваш **Отдел / Должность**:",
+            parse_mode=None,
+        )
         await state.set_state(RegistrationState.waiting_for_department)
 
     async def process_department(self, message: types.Message, state: FSMContext) -> None:
@@ -666,7 +686,8 @@ class TelegramAdapter(BaseChatInterface):
             return
         await state.update_data(department=dep)
         await message.answer(
-            "И последнее. Опишите **зачем** вам нужен доступ (например: 'формирую отчеты по звонкам'):",
+            "И последнее. Опишите **зачем** вам нужен доступ "
+            "(например: 'анализирую продажи и выручку по филиалам'):",
             parse_mode=None,
         )
         await state.set_state(RegistrationState.waiting_for_purpose)
@@ -1184,8 +1205,9 @@ class TelegramAdapter(BaseChatInterface):
         page: int,
         total_pages: int,
         prefix: str,
+        done_label: str | None = None,
     ) -> InlineKeyboardMarkup:
-        """Клавиатура выбора значений поля: чек-боксы + пагинация + назад.
+        """Клавиатура выбора значений поля: чек-боксы + пагинация + назад/сохранить.
 
         Args:
             fields: Снимок полей-ограничений (list of {field, description, values}).
@@ -1195,6 +1217,8 @@ class TelegramAdapter(BaseChatInterface):
             total_pages: Всего страниц значений.
             prefix: Префикс callback'ов, завершён подчёркиванием
                 ("arole_r_" / "adm_res_").
+            done_label: Подпись кнопки сохранения/применения прямо с
+                экрана значений; None — кнопку не добавлять.
         """
         if not (0 <= field_idx < len(fields)):
             return InlineKeyboardMarkup(inline_keyboard=[])
@@ -1258,9 +1282,14 @@ class TelegramAdapter(BaseChatInterface):
                 )
             rows.append(nav)
 
-        rows.append([
-            InlineKeyboardButton(text="◀ Назад", callback_data=f"{prefix}ov"),
-        ])
+        bottom_row: list[InlineKeyboardButton] = [
+            InlineKeyboardButton(text="◀ К полям", callback_data=f"{prefix}ov"),
+        ]
+        if done_label:
+            bottom_row.append(
+                InlineKeyboardButton(text=done_label, callback_data=f"{prefix}done"),
+            )
+        rows.append(bottom_row)
 
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1477,7 +1506,7 @@ class TelegramAdapter(BaseChatInterface):
                 await callback.answer("Пользователь уже одобрен.", show_alert=True)
                 return
 
-            roles = self._load_roles()
+            roles = await asyncio.to_thread(self._load_roles)
             if not roles:
                 await callback.answer(
                     "В config/roles.yaml нет ролей. Добавьте роли и попробуйте снова.",
@@ -2068,7 +2097,7 @@ class TelegramAdapter(BaseChatInterface):
     ) -> None:
         """Открыть редактор ролей существующего пользователя."""
         uid = str(user_data.get("id", ""))
-        roles = self._load_roles()
+        roles = await asyncio.to_thread(self._load_roles)
         if not roles:
             await callback.answer(
                 "В config/roles.yaml нет ролей.",
@@ -2644,6 +2673,9 @@ class TelegramAdapter(BaseChatInterface):
                 )
                 kb = self._build_res_values_keyboard(
                     fields, selected, field_idx, page, total_pages, prefix,
+                    done_label=(
+                        "💾 Применить" if approval else "💾 Сохранить"
+                    ),
                 )
             else:
                 text = self._render_res_overview(

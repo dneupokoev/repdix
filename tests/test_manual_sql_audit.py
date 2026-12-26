@@ -10,7 +10,7 @@ logs/manual_sql.log), поэтому в тестах его путь подме�
 
 from __future__ import annotations
 
-dv_file_version = '261030.01'
+dv_file_version = '261225.01'
 
 import asyncio
 import json
@@ -23,6 +23,7 @@ import pytest
 from app.core import manual_sql_audit as msa
 from app.core.engine import RepdixEngine
 from app.core.manual_sql_audit import log_manual_sql
+from app.core.settings import APP_VERSION
 from app.interfaces.base import ChatMessage
 
 
@@ -167,6 +168,7 @@ def test_log_manual_sql_writes_full_sql_and_duration(
     assert entry["duration_ms"] == pytest.approx(42.5)
     assert entry["status"] == "success"
     assert entry["rows_returned"] == 3
+    assert entry["app_version"] == APP_VERSION
     assert "error" not in entry
 
 

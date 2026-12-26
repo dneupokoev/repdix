@@ -1,5 +1,5 @@
 # app/main.py
-dv_file_version = '261223.01'
+dv_file_version = '261225.01'
 """Точка входа repdix: выбор адаптера и запуск event loop"""
 
 import asyncio
@@ -18,6 +18,7 @@ from app.core.db_manager import DBManager
 from app.core.engine import RepdixEngine
 from app.core.llm_client import LLMClient
 from app.core.restrictions_config import load_restrictions
+from app.core.settings import APP_VERSION
 from app.core.user_manager import UserManager
 from app.interfaces.cli_adapter import CLIAdapter
 from app.interfaces.telegram_adapter import TelegramAdapter
@@ -108,7 +109,7 @@ def _log_startup_banner() -> None:
     logger.info(line)
     logger.info(
         "REPDIX START | version=%s | started_at=%s | pid=%d",
-        dv_file_version,
+        APP_VERSION,
         started_at,
         os.getpid(),
     )
@@ -119,7 +120,7 @@ def _log_startup_banner() -> None:
     audit_logger.info(json.dumps({
         "timestamp": datetime.now().isoformat(),
         "type": "startup",
-        "version": dv_file_version,
+        "version": APP_VERSION,
         "pid": os.getpid(),
     }, ensure_ascii=False))
 
@@ -376,7 +377,7 @@ async def _shutdown(engine: RepdixEngine, adapter) -> None:
 
     logger.info(
         "REPDIX STOP | version=%s | stopped_at=%s",
-        dv_file_version,
+        APP_VERSION,
         datetime.now().isoformat(timespec="seconds"),
     )
 
@@ -385,7 +386,7 @@ async def _shutdown(engine: RepdixEngine, adapter) -> None:
     audit_logger.info(json.dumps({
         "timestamp": datetime.now().isoformat(),
         "type": "shutdown",
-        "version": dv_file_version,
+        "version": APP_VERSION,
     }, ensure_ascii=False))
 
     logger.info("repdix остановлен")

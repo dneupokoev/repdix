@@ -1,5 +1,5 @@
 # app/core/restrictions_guard.py
-dv_file_version = '261223.02'
+dv_file_version = '261225.03'
 """Встраивание фильтра ограничений данных в SQL через sqlglot AST.
 
 Каждая ссылка на таблицу, у которой по реестру (restrictions_registry)

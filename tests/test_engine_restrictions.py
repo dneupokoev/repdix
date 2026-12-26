@@ -1,14 +1,18 @@
 # tests/test_engine_restrictions.py
-dv_file_version = '261223.01'
+dv_file_version = '261225.04'
 """Тесты интеграции ограничений данных (meta.restrictions) в engine."""
 
+import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import yaml
 
 from app.core.engine import RepdixEngine
 from app.core.restrictions_config import RestrictionField, RestrictionsConfig
 from app.core.restrictions_guard import RestrictionsScopeError
+from app.core.user_manager import UserManager
 from app.interfaces.base import ChatMessage
 
 
@@ -299,3 +303,155 @@ async def test_no_restriction_block_without_scope(
     assert "Доступ пользователя к данным ограничен" not in captured.get(
         "system", "",
     )
+
+
+def _users_yaml_with_scope(tmp_path: Path, role: str = "analyst") -> Path:
+    """users.yaml с пользователем 8925565111 и ограничением center_name."""
+    users_path = tmp_path / "users.yaml"
+    users_path.write_text(
+        yaml.safe_dump(
+            {"users": [{
+                "id": "8925565111",
+                "username": "",
+                "full_name": "Тест Дима",
+                "is_active": True,
+                "roles": [role],
+                "comment": "",
+                "meta": {"restrictions": {"center_name": ["13_Колпино"]}},
+            }]},
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    return users_path
+
+
+def _center_config() -> RestrictionsConfig:
+    """Конфиг поля center_name (значения — как в реальном restrictions.yaml)."""
+    return RestrictionsConfig(
+        fields=(
+            RestrictionField(
+                field="center_name",
+                description="Центр",
+                values=("13_Колпино", "01_Москва"),
+            ),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_process_message_llm_applies_scope_from_real_users_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end LLM-ветка: scope из users.yaml доходит до выполнения SQL.
+
+    Регрессия инцидента: при сохранённом ограничении center_name все
+    таблицы с этой колонкой обязаны оборачиваться в подзапрос с фильтром
+    до execute_query (а не после / только в промпте).
+    """
+    monkeypatch.setattr(
+        "app.core.engine.load_restrictions", lambda: _center_config(),
+    )
+    um = UserManager(users_yaml_path=str(_users_yaml_with_scope(tmp_path)))
+    engine = _make_engine(um)
+    engine.restrictions_registry = FakeRegistry({
+        ("db_analysis", "pbi_centers_monthly"): {"center_name"},
+    })
+
+    sql = (
+        "SELECT `year_month`, COUNT(DISTINCT `center_name`) AS `centers` "
+        "FROM `db_analysis`.`pbi_centers_monthly` "
+        "GROUP BY `year_month` ORDER BY `year_month`"
+    )
+
+    class FakeLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_context_length(self, model: str) -> int:
+            return 32768
+
+        async def chat(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "choices": [{
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "execute_sql",
+                                    "arguments": json.dumps({"sql": sql}),
+                                },
+                            }],
+                        },
+                    }],
+                }
+            return {
+                "choices": [{
+                    "message": {"content": "готово", "tool_calls": None},
+                }],
+            }
+
+    engine.llm_client = FakeLLM()
+    db = MagicMock()
+    db.get_schemas = AsyncMock(return_value=[])
+    db.get_table_list = AsyncMock(return_value=[])
+    db.get_db_config = MagicMock(
+        return_value={"type": "mysql", "database": "db_analysis"},
+    )
+    db.get_db_type = MagicMock(return_value="mysql")
+    db.execute_query = AsyncMock(return_value=[{"year_month": "2026-12", "centers": 1}])
+    engine.db_manager = db
+
+    state = engine.sessions.get("8925565111")
+    state.current_db = "main_db"
+    msg = ChatMessage(user_id="8925565111", chat_id="8925565111", text="продажи?")
+
+    await engine.process_message(msg)
+
+    assert db.execute_query.await_count >= 1
+    executed_sql = db.execute_query.await_args.args[1]
+    assert "FROM (SELECT * FROM `db_analysis`.`pbi_centers_monthly`" in executed_sql
+    assert "center_name IN ('13_Колпино')" in executed_sql
+
+
+@pytest.mark.asyncio
+async def test_process_message_manual_sql_applies_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ручной /sql также фильтруется по ограничению пользователя."""
+    monkeypatch.setattr(
+        "app.core.engine.load_restrictions", lambda: _center_config(),
+    )
+    um = UserManager(
+        users_yaml_path=str(_users_yaml_with_scope(tmp_path, role="admin")),
+    )
+    engine = _make_engine(um)
+    engine.restrictions_registry = FakeRegistry({
+        ("db_analysis", "pbi_centers_monthly"): {"center_name"},
+    })
+    db = MagicMock()
+    db.get_db_config = MagicMock(
+        return_value={"type": "mysql", "database": "db_analysis"},
+    )
+    db.get_db_type = MagicMock(return_value="mysql")
+    db.execute_query = AsyncMock(return_value=[{"centers": 1}])
+    engine.db_manager = db
+
+    state = engine.sessions.get("8925565111")
+    state.current_db = "main_db"
+    msg = ChatMessage(
+        user_id="8925565111",
+        chat_id="8925565111",
+        text="/sql SELECT COUNT(DISTINCT center_name) AS centers FROM pbi_centers_monthly",
+    )
+
+    await engine.process_message(msg)
+
+    db.execute_query.assert_awaited()
+    executed_sql = db.execute_query.await_args.args[1]
+    assert "center_name IN ('13_Колпино')" in executed_sql

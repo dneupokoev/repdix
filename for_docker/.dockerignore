@@ -1,5 +1,6 @@
-# docker/.dockerignore
+# for_docker/.dockerignore
 #
+# docker_update.sh копирует бандл for_docker/ в папку развёртывания docker/;
 # Build context = docker/ (см. compose.yaml: APP_CONTEXT/REDIS_CONTEXT = ./).
 # app.dockerfile копирует в образ только requirements.txt, app/ и README.md,
 # redis.dockerfile — dockerfiles/redis.conf. Всё остальное в контекст не нужно:

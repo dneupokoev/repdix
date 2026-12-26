@@ -7,7 +7,7 @@ WARNING в security.log, если у пользователя есть прав�
 
 from __future__ import annotations
 
-dv_file_version = '261030.01'
+dv_file_version = '261224.01'
 
 import asyncio
 import logging

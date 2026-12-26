@@ -1,5 +1,5 @@
 # app/core/rbac_guard.py
-dv_file_version = '261207.01'
+dv_file_version = '261224.01'
 """RBAC-гард: проверка SQL на соответствие ролям пользователя.
 
 Ключевые принципы:

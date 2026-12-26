@@ -1,5 +1,5 @@
 # app/core/restrictions_config.py
-dv_file_version = '261223.01'
+dv_file_version = '261225.03'
 """Локальный конфиг ограничений доступа (config/restrictions.yaml).
 
 Единый источник истины о том, КАКИЕ поля данных можно ограничивать и

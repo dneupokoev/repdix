@@ -1,5 +1,5 @@
 # app/interfaces/cli_adapter.py
-dv_file_version = '261207.02'
+dv_file_version = '261226.01'
 """Консольный адаптер для быстрой отладки ядра repdix"""
 
 import asyncio
@@ -8,6 +8,7 @@ import os
 import sys
 
 from app.core.engine import RepdixEngine
+from app.core.settings import APP_VERSION
 from app.interfaces.base import BaseChatInterface, ChatMessage
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,7 @@ class CLIAdapter(BaseChatInterface):
 
         print("=" * 60)
         print("repdix CLI")
+        print(f"Версия: {APP_VERSION}")
         print(f"ADAPTER: {os.environ.get('ADAPTER', 'cli')!r}")
         print(f"CLI_USER_ID: {self.user_id}")
         print("Команды: :help, :clear, :quit (или exit). "
@@ -134,8 +136,8 @@ class CLIAdapter(BaseChatInterface):
             "  :clear  — очистить историю (то же, что /clear)\n"
             "  :quit   — выход (или exit)\n"
             "  Ctrl+C  — отменить текущий запрос\n"
-            "Все остальные команды (/db, /model, /sql, /history, /settings и т.п.) —\n"
-            "уходят в engine как обычно."
+            "Остальные команды (/db, /model, /sql, /history, /settings и т.п.) —\n"
+            "передаются ядру как обычные команды бота."
         )
 
     # ------------------------------------------------------------------

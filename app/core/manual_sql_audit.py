@@ -1,5 +1,5 @@
 # app/core/manual_sql_audit.py
-dv_file_version = '261207.01'
+dv_file_version = '261225.01'
 """Отдельный аудит ручных SQL-запросов (команда /sql).
 
 Зачем отдельный файл:
@@ -26,6 +26,8 @@ import logging
 import os
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
+
+from app.core.settings import APP_VERSION
 
 __all__ = ["get_manual_sql_logger", "log_manual_sql"]
 
@@ -108,6 +110,7 @@ def log_manual_sql(
     duration_ms: float,
     rows_returned: int | None = None,
     error: str | None = None,
+    app_version: str = APP_VERSION,
 ) -> None:
     """Пишет одну запись аудита ручного SQL в logs/manual_sql.log.
 
@@ -118,6 +121,7 @@ def log_manual_sql(
         duration_ms: Длительность выполнения в миллисекундах.
         rows_returned: Число строк (только при успехе).
         error: Текст ошибки (None при успехе).
+        app_version: Версия приложения (по умолчанию ``APP_VERSION``).
 
     Никогда не выбрасывает исключение: сбой аудита не должен ломать /sql.
     """
@@ -129,6 +133,7 @@ def log_manual_sql(
         "sql": sql if isinstance(sql, str) else str(sql),
         "duration_ms": round(float(duration_ms or 0.0), 3),
         "status": "error" if error is not None else "success",
+        "app_version": str(app_version or ""),
     }
     if error is not None:
         payload["error"] = str(error)

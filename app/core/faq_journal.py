@@ -1,5 +1,5 @@
 # app/core/faq_journal.py
-dv_file_version = '261207.02'
+dv_file_version = '261225.01'
 """Журнал действий по /faq и разметка матчинга (MySQL, ``db_repdix.faq_actions``).
 
 Метки «какие пары людей/админа считают похожими вопросами» — единственный
@@ -55,6 +55,7 @@ from datetime import datetime
 import aiomysql
 
 from app.core.faq_report import question_norm_key
+from app.core.settings import APP_VERSION
 from app.core.uid_gen import uid_gen
 
 logger = logging.getLogger(__name__)
@@ -83,8 +84,8 @@ _INSERT_FAQ_ACTION = """
 INSERT INTO faq_actions (
     uid, ts, action, actor_id, turn_uid, group_index,
     question, question_norm, candidate_question, candidate_uid,
-    overlap, threshold, details
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    overlap, threshold, details, app_version
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 
 
@@ -172,6 +173,7 @@ async def log_faq_action(
     overlap: object = None,
     threshold: object = None,
     details: dict | None = None,
+    app_version: object = APP_VERSION,
 ) -> bool:
     """Записывает действие журнала в ``faq_actions`` (fail-open).
 
@@ -196,6 +198,8 @@ async def log_faq_action(
         overlap: overlap coefficient кандидата (события матчинга).
         threshold: порог, относительно которого интерпретируется overlap.
         details: произвольный контекст (сериализуется в JSON).
+        app_version: версия приложения на момент действия (по умолчанию
+            единая ``APP_VERSION`` из app/core/settings.py).
 
     Returns:
         True — запись выполнена; False — пул не задан, неизвестный тип
@@ -228,6 +232,7 @@ async def log_faq_action(
             _to_float(threshold),
             json.dumps(details, ensure_ascii=False, sort_keys=True)
             if details else None,
+            _to_text(app_version, 32),
         )
         async with pool.acquire() as conn:
             async with conn.cursor() as cur:

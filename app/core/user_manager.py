@@ -1,5 +1,5 @@
 # app/core/user_manager.py
-dv_file_version = '261223.05'
+dv_file_version = '261225.01'
 """Управление пользователями repdix через config/users.yaml"""
 
 import asyncio
@@ -607,7 +607,19 @@ class UserManager:
             else:
                 meta.pop("restrictions", None)
             users[uid]["meta"] = meta
-            return self._save_users_yaml(users)
+            saved = self._save_users_yaml(users)
+            if saved:
+                if cleaned:
+                    logger.info(
+                        "Ограничения данных пользователя %s обновлены: %s",
+                        uid, cleaned,
+                    )
+                else:
+                    logger.info(
+                        "Ограничения данных пользователя %s сняты (полный доступ)",
+                        uid,
+                    )
+            return saved
 
     async def toggle_user_active(self, user_id: str) -> tuple[bool, bool]:
         """Переключает is_active пользователя (для админ-панели).

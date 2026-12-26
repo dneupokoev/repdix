@@ -1,5 +1,8 @@
 #!/bin/bash
-# docker/docker_build.sh
+# for_docker/docker_build.sh
+#
+# В развёрнутой папке docker/ (копия бандла for_docker/ от docker_update.sh)
+# путь к compose.yaml резолвится относительно самого скрипта.
 #
 # DOCKER_BUILDKIT=0 — чтобы pip install мог достучаться до github.com
 # (BuildKit игнорирует network: host в build).

@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-dv_file_version = '261223.01'
+dv_file_version = '261224.01'
 
 import asyncio
 from pathlib import Path

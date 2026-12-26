@@ -1,5 +1,5 @@
 # app/core/feedback_store.py
-dv_file_version = '261207.03'
+dv_file_version = '261225.01'
 """Оценки ответов бота (👍/👎) с комментариями в MySQL (схема ``db_repdix``).
 
 Хранение — таблица ``turn_feedback`` (DDL — app/core/telemetry.py,
@@ -36,6 +36,7 @@ chat_id (нечисловые) — запись отклоняется с WARNIN
 import logging
 from datetime import datetime, timedelta
 
+from app.core.settings import APP_VERSION
 from app.core.uid_gen import uid_gen
 
 logger = logging.getLogger(__name__)
@@ -148,7 +149,7 @@ async def fetch_turn_meta(pool, turn_uid: int) -> dict | None:
 
 async def save_rating(pool, *, turn_uid: int, user_id: str, chat_id: str,
                       model: str | None, question_preview: str | None,
-                      rating: str) -> bool:
+                      rating: str, app_version: object = APP_VERSION) -> bool:
     """Сохраняет (или перезаписывает) оценку хода пользователя.
 
     Upsert по уникальному ключу ``(turn_uid, user_id)``: повторное нажатие
@@ -166,6 +167,8 @@ async def save_rating(pool, *, turn_uid: int, user_id: str, chat_id: str,
         question_preview: превью вопроса (обрезок ``turns.question`` до
             500 символов; может быть None).
         rating: ``up`` или ``down`` (иное значение → False).
+        app_version: версия приложения на момент оценки (по умолчанию
+            единая ``APP_VERSION`` из app/core/settings.py).
 
     Returns:
         True — сохранено; False — пул не задан, невалидный вход или ошибка
@@ -198,12 +201,13 @@ async def save_rating(pool, *, turn_uid: int, user_id: str, chat_id: str,
                 await cur.execute(
                     "INSERT INTO turn_feedback"
                     " (uid, ts, turn_uid, user_id, chat_id, model,"
-                    " question_preview, rating)"
-                    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
+                    " question_preview, rating, app_version)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
                     " ON DUPLICATE KEY UPDATE"
                     " ts = VALUES(ts), model = VALUES(model),"
                     " question_preview = VALUES(question_preview),"
-                    " rating = VALUES(rating)",
+                    " rating = VALUES(rating),"
+                    " app_version = VALUES(app_version)",
                     (
                         uid_gen.generate(_sync=True),
                         datetime.now(),
@@ -213,6 +217,7 @@ async def save_rating(pool, *, turn_uid: int, user_id: str, chat_id: str,
                         _to_text(model, _MODEL_LIMIT),
                         _to_text(question_preview, _QUESTION_PREVIEW_LIMIT),
                         rating,
+                        _to_text(app_version, 32),
                     ),
                 )
     except Exception as e:

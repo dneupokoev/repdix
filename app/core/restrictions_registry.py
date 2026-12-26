@@ -1,5 +1,5 @@
 # app/core/restrictions_registry.py
-dv_file_version = '261223.02'
+dv_file_version = '261224.01'
 """Реестр таблиц с колонками-ограничениями (динамический, information_schema).
 
 Зачем: фильтр ограничений данных (restrictions_guard) не привязан к
@@ -200,7 +200,9 @@ class RestrictionsRegistry:
         if self._is_stale(db_name):
             await self.refresh(db_name)
 
-        flags = self._flags.get(db_name, {})
+        # setdefault, а не get: без записи в _flags результат точечной
+        # проверки ушёл бы во временный словарь и не кэшировался бы.
+        flags = self._flags.setdefault(db_name, {})
         if key in flags:
             return flags[key]
 

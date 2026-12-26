@@ -1,8 +1,13 @@
-# compose.yaml
+# compose.yaml (исходник — бандл for_docker/compose.yaml)
+#
+# В развёртывании docker_update.sh копирует бандл for_docker/ в папку docker/;
+# там compose-файл лежит как docker/compose.yaml и рядом оказываются app/,
+# config/, .env, requirements.txt и README.md.
 #
 # ВАЖНО: docker compose резолвит ОТНОСИТЕЛЬНЫЕ пути в env_file,
-# volumes и build.context ОТНОСИТЕЛЬНО ЭТОГО файла (docker/compose.yaml),
-# а не относительно cwd. Поэтому дефолты указывают на docker/*:
+# volumes и build.context ОТНОСИТЕЛЬНО ЭТОГО файла (в развёртывании —
+# docker/compose.yaml), а не относительно cwd. Поэтому дефолты указывают
+# на docker/*:
 #   ENV_FILE         — путь к .env (по умолчанию ./.env = docker/.env)
 #   APP_CONTEXT      — build context для app (по умолчанию ./ = docker/)
 #   CONFIG_DIR       — каталог config (по умолчанию ./config = docker/config)

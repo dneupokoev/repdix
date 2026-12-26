@@ -1,5 +1,5 @@
 # tests/test_restrictions_config.py
-dv_file_version = '261223.01'
+dv_file_version = '261224.01'
 """Тесты для app.core.restrictions_config (загрузчик config/restrictions.yaml)."""
 
 import app.core.restrictions_config as rc

@@ -1,5 +1,5 @@
 # app/core/engine.py
-dv_file_version = '261223.08'
+dv_file_version = '261225.04'
 """Ядро repdix: диспетчер сообщений, не зависящий от мессенджера.
 
 Оценки ответов (кнопки 👍/👎 под итоговым анализом): хранение —
@@ -72,7 +72,7 @@ from app.core.restrictions_guard import (
 from app.core.restrictions_registry import RestrictionsRegistry
 from app.core.sql_complexity import SQLTooComplex, check_complexity
 from app.core.manual_sql_audit import log_manual_sql
-from app.core.settings import get_settings
+from app.core.settings import APP_VERSION, get_settings
 from app.core.user_manager import COMMAND_ACCESS, command_allowed
 from app.interfaces.base import ChatMessage, ChatResponse
 
@@ -1406,6 +1406,9 @@ class RepdixEngine:
                 audit_answer = await asyncio.to_thread(
                     self._filter_help_by_access, audit_answer, user_id
                 )
+                audit_answer = (
+                    f"{audit_answer.rstrip()}\n\nВерсия: {APP_VERSION}"
+                )
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
@@ -1675,6 +1678,7 @@ class RepdixEngine:
                 state.last_model_used = "algorithm (command)"
                 active_model_display = state.current_model or f"авто-выбор (роутер: {self.tool_model})"
                 lines = [
+                    f"Версия: {APP_VERSION}",
                     f"Активная модель: {active_model_display}",
                     f"Лимит истории: {self.max_history}",
                 ]
@@ -1752,7 +1756,7 @@ class RepdixEngine:
                 if not fact:
                     audit_answer = (
                         "Напишите, что запомнить (например: "
-                        "/remember я работаю с центром Пример_Г)"
+                        "/remember игнорируй технические звонки)"
                     )
                 else:
                     state.long_term_facts.append(fact)
@@ -2014,6 +2018,7 @@ class RepdixEngine:
                         sql=audit_sql,
                         duration_ms=duration * 1000,
                         rows_returned=len(rows),
+                        app_version=APP_VERSION,
                     )
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
@@ -2031,6 +2036,7 @@ class RepdixEngine:
                         sql=audit_sql,
                         duration_ms=duration * 1000,
                         error=err_str,
+                        app_version=APP_VERSION,
                     )
                     # Журнал падения SQL (таймауты/ошибки) в MySQL —
                     # запросная аналитика «где режут запросы»; fail-open,
@@ -2050,6 +2056,7 @@ class RepdixEngine:
                         error_type=classify_sql_error(e),
                         error_text=err_str,
                         duration_ms=duration * 1000,
+                        app_version=APP_VERSION,
                     )
                     if "timeout" in err_str.lower() or "MAX_EXECUTION_TIME" in err_str:
                         timeout_val = os.environ.get('SQL_QUERY_TIMEOUT', '15')
@@ -2754,6 +2761,7 @@ class RepdixEngine:
                                 error_type=classify_sql_error(e),
                                 error_text=err_str,
                                 duration_ms=duration * 1000,
+                                app_version=APP_VERSION,
                             )
                             if "timeout" in err_str.lower() or "MAX_EXECUTION_TIME" in err_str:
                                 timeout_val = os.environ.get('SQL_QUERY_TIMEOUT', '15')
@@ -2850,7 +2858,13 @@ class RepdixEngine:
                     final_text = "⚠️ Я собрал данные, но не смог сформулировать вывод. Попробуйте уточнить вопрос."
 
                 lower_text = final_text.lower()
-                if "доступ запрещен" in lower_text or "извините" in lower_text or "к сожалению" in lower_text:
+                # Отказ LLM: «запрещён» с ё — распространённое написание,
+                # без обоих вариантов проверка срабатывала бы не всегда.
+                refusal_markers = (
+                    "доступ запрещен", "доступ запрещён",
+                    "извините", "к сожалению",
+                )
+                if any(marker in lower_text for marker in refusal_markers):
                     if len(final_text) > 150:
                         final_text = "⛔ Нет доступа к данным."
 
@@ -3449,6 +3463,7 @@ class RepdixEngine:
             model=meta.get("model"),
             question_preview=meta.get("question_preview"),
             rating=rating,
+            app_version=APP_VERSION,
         )
         if not ok:
             return False, "Не удалось сохранить оценку — телеметрия недоступна."
@@ -3642,6 +3657,7 @@ class RepdixEngine:
             group_index=index,
             question=str(group["question"]),
             details={"updated": existing is not None, "source_ts": best_ts},
+            app_version=APP_VERSION,
         )
         return (
             f"✅ FAQ-пример {action} (№{len(entries)}): "
@@ -3773,6 +3789,7 @@ class RepdixEngine:
             "status": self._classify_answer_status(answer),
             "sql_count": state.current_turn_sql_count,
             "steps_used": state.current_turn_step,
+            "app_version": APP_VERSION,
         }
         if state.current_turn_started_at:
             data["duration_sec"] = round(
@@ -3822,6 +3839,7 @@ class RepdixEngine:
                 )
                 if state.current_turn_sqls else None
             ),
+            "app_version": APP_VERSION,
         })
         # Мета хода в индекс оценок: очередь log_turn может не успеть
         # слиться к моменту нажатия пользователем 👍/👎 — rate_turn()
@@ -3865,6 +3883,7 @@ class RepdixEngine:
             "answer_status": self._classify_answer_status(answer),
             "sql_count": state.current_turn_sql_count,
             "steps_used": state.current_turn_step,
+            "app_version": APP_VERSION,
         }
         if state.current_turn_started_at:
             data["duration_sec"] = round(
@@ -3898,6 +3917,7 @@ class RepdixEngine:
             "chat_id": chat_id,
             "step": getattr(state, "current_turn_step", 0) if state else 0,
             "tool": tool,
+            "app_version": APP_VERSION,
         }
         if error:
             data["error"] = error
@@ -3912,4 +3932,5 @@ class RepdixEngine:
             "source": source,
             "original_sql": original_sql,
             "expanded_sql": expanded_sql,
+            "app_version": APP_VERSION,
         }, ensure_ascii=False))

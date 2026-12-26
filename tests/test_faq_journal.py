@@ -1,12 +1,12 @@
 # tests/test_faq_journal.py
 from __future__ import annotations
 
-dv_file_version = '261207.01'
+dv_file_version = '261225.01'
 """Тесты журнала действий по /faq (app/core/faq_journal.py).
 
 Покрытие (живые БД и сеть не используются — пул aiomysql заменён моком):
-- log_faq_action: INSERT в faq_actions (состав и параметры записи, 13
-  полей), fail-open при ошибке БД (WARNING вместо исключения), пропуск
+- log_faq_action: INSERT в faq_actions (состав и параметры записи, 14
+  полей, включая app_version), fail-open при ошибке БД (WARNING вместо исключения), пропуск
   при pool=None и при неизвестном типе действия, кап текстов контекста
   (_CONTEXT_TEXT_LIMIT), question_norm из текста вопроса (пустой → None);
 - константы ACTION_* перечислены в COMMENT схемы faq_actions
@@ -84,7 +84,7 @@ class FakeJournalPool:
 
 @pytest.mark.asyncio
 async def test_log_faq_action_inserts_full_context():
-    """approve: все поля контекста попадают в запись (13 параметров)."""
+    """approve: все поля контекста попадают в запись (14 параметров)."""
     pool = FakeJournalPool()
     ok = await log_faq_action(
         pool,
@@ -98,10 +98,10 @@ async def test_log_faq_action_inserts_full_context():
     assert len(pool.queries) == 1
     sql, params = pool.queries[0]
     assert sql.startswith("INSERT INTO faq_actions")
-    assert len(params) == 13  # по числу колонок faq_actions
+    assert len(params) == 14  # по числу колонок faq_actions
     (uid, ts, action, actor_id, turn_uid, group_index, question,
      question_norm, candidate_question, candidate_uid, overlap,
-     threshold, details) = params
+     threshold, details, app_version) = params
     assert isinstance(uid, int) and uid > 0  # uid_gen (18-значный)
     assert isinstance(ts, datetime)
     assert action == "approve"
@@ -119,6 +119,8 @@ async def test_log_faq_action_inserts_full_context():
     assert json.loads(details) == {
         "updated": False, "source_ts": "2026-12-01T10:00:00",
     }
+    from app.core.settings import APP_VERSION
+    assert app_version == APP_VERSION
 
 
 @pytest.mark.asyncio

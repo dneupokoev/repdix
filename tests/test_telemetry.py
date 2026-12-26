@@ -1,7 +1,7 @@
 # tests/test_telemetry.py
 from __future__ import annotations
 
-dv_file_version = '261207.17'
+dv_file_version = '261226.01'
 """Тесты внутренней телеметрии ходов (MySQL db_repdix) и её интеграции в engine.
 
 Покрытие (живые БД и сеть не используются — aiomysql заменён моками):
@@ -35,6 +35,7 @@ import pytest
 
 from app.core.engine import RepdixEngine
 from app.core.faq_report import NORMALIZATION_VERSION, question_norm_key
+from app.core.settings import APP_VERSION
 from app.core.telemetry import (
     _TEXT_LIMIT,
     _check_schema_current,
@@ -190,6 +191,7 @@ async def test_start_creates_pool_and_schema(pools):
         # нормализации (детерминированный GROUP BY без пересчёта).
         assert "question_norm CHAR(64) NULL" in ddl
         assert "question_norm_ver SMALLINT UNSIGNED NULL" in ddl
+        assert "app_version VARCHAR(32) NULL" in ddl
         assert "idx_turns_question_norm" in ddl
         assert "answer MEDIUMTEXT NULL" in ddl
         assert "idx_turns_ts" in ddl
@@ -222,6 +224,7 @@ async def test_start_creates_pool_and_schema(pools):
         assert feedback_ddl.startswith(
             "CREATE TABLE IF NOT EXISTS turn_feedback")
         assert "rating VARCHAR(8) NOT NULL" in feedback_ddl
+        assert "app_version VARCHAR(32) NULL" in feedback_ddl
         assert "UNIQUE KEY uq_feedback_turn_user (turn_uid, user_id)" in feedback_ddl
         assert "turn_uid BIGINT UNSIGNED NULL" in feedback_ddl
         assert "question_preview VARCHAR(512) NULL" in feedback_ddl
@@ -240,6 +243,7 @@ async def test_start_creates_pool_and_schema(pools):
         assert "overlap DOUBLE NULL" in journal_ddl
         assert "threshold DOUBLE NULL" in journal_ddl
         assert "details MEDIUMTEXT NULL" in journal_ddl
+        assert "app_version VARCHAR(32) NULL" in journal_ddl
         assert "idx_faq_actions_action" in journal_ddl
         assert "idx_faq_actions_ts" in journal_ddl
         assert "COMMENT='Журнал действий по /faq" in journal_ddl
@@ -255,13 +259,14 @@ async def test_start_creates_pool_and_schema(pools):
         assert "error_type VARCHAR(32) NOT NULL" in errors_ddl
         assert "error_text MEDIUMTEXT NULL" in errors_ddl
         assert "duration_ms DOUBLE NULL" in errors_ddl
+        assert "app_version VARCHAR(32) NULL" in errors_ddl
         assert "idx_sql_errors_ts" in errors_ddl
         assert "idx_sql_errors_error_type" in errors_ddl
         assert "COMMENT='Журнал падения SQL-запросов" in errors_ddl
         # Проверка актуальности схемы: information_schema.COLUMNS для
         # колонки uid (мок fetchone → None: колонки нет → ERROR с
         # подсказкой миграции; ALTER не выполняется — схему меняет
-        # внешний migrate_uid_schema.py).
+        # внешняя uid-миграция, скрипт удалён из репозитория).
         assert pool.executed[5][0].startswith(
             "SELECT COUNT(*) FROM information_schema.COLUMNS")
         assert len(pool.executed) == 6  # без ALTER: схема только читается
@@ -294,9 +299,10 @@ class _ScriptedCursor:
 
 @pytest.mark.asyncio
 async def test_check_schema_current_uid_missing_error(caplog):
-    """Старая схема (нет uid): ERROR с подсказкой migrate_uid_schema.py;
-    проверка колонок нормализации не выполняется (один явный ERROR, а не
-    два на одну и ту же устаревшую базу)."""
+    """Старая схема (нет uid): ERROR с подсказкой о восстановлении
+    migrate_uid_schema.py из истории git; проверка колонок нормализации
+    не выполняется (один явный ERROR, а не два на одну и ту же устаревшую
+    базу)."""
     with caplog.at_level(logging.ERROR, logger="app.core.telemetry"):
         await _check_schema_current(
             _ScriptedCursor(uid_present=False, columns=[]),
@@ -316,6 +322,7 @@ async def test_check_schema_current_missing_norm_columns_error(caplog):
         )
     text = caplog.text
     assert "question_norm" in text and "question_norm_ver" in text
+    assert "app_version" in text
     assert "ALTER TABLE turns" in text
     assert "backfill_question_norm.py" in text
 
@@ -326,7 +333,7 @@ async def test_check_schema_current_up_to_date_is_silent(caplog):
     with caplog.at_level(logging.ERROR, logger="app.core.telemetry"):
         await _check_schema_current(_ScriptedCursor(
             uid_present=True,
-            columns=["question_norm", "question_norm_ver"],
+            columns=["question_norm", "question_norm_ver", "app_version"],
         ))
     assert caplog.text == ""
 
@@ -722,6 +729,7 @@ async def test_long_fields_truncated_to_column_size(pools):
     assert len(params[8]) == 64   # question_norm CHAR(64) (sha256-hex)
     assert params[10] == "о" * 100  # ответ короче капа — без изменений
     assert len(params[11]) == 2   # answer_status не обрезан
+    assert params[19] is None     # app_version не передан → NULL
 
 
 @pytest.mark.asyncio
@@ -822,6 +830,7 @@ def test_log_audit_duplicates_summary_to_telemetry():
     assert record["total_tokens"] == 150
     # SQL хода — JSON-список (источник для /faq approve).
     assert json.loads(record["sqls"]) == ["SELECT 1", "SELECT 2"]
+    assert record["app_version"] == APP_VERSION
 
 
 def test_log_audit_empty_question_norm_none():

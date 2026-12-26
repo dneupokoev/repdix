@@ -1,5 +1,5 @@
 # app/core/telemetry.py
-dv_file_version = '261207.18'
+dv_file_version = '261226.01'
 """Внутренняя телеметрия ходов диалога в MySQL/MariaDB (схема ``db_repdix``).
 
 Каждый обработанный ход (ответ LLM, команда, ошибка) пишется одной строкой
@@ -9,8 +9,11 @@ dv_file_version = '261207.18'
 нормализованному вопросу (question_norm + версия правил question_norm_ver —
 детерминированный GROUP BY без пересчёта нормализации по истории),
 статус ответа, число шагов/SQL, длительность ответа, тексты выполненных за
-ход SQL (JSON-список, для одобрения FAQ-примеров) и токены
-(prompt/completion/total из ``usage`` ответа LLM).
+ход SQL (JSON-список, для одобрения FAQ-примеров), токены
+(prompt/completion/total из ``usage`` ответа LLM) и версия приложения
+(``app_version`` — единая ``APP_VERSION`` из app/core/settings.py; NULL —
+история до введения колонки). Та же колонка ``app_version`` пишется в
+``turn_feedback``, ``faq_actions`` и ``sql_errors``.
 Эти данные — источник для отчётов (частые вопросы, метрики), доступ из
 внешних приложений (DBeaver и т.п.); audit.log при этом продолжает хранить
 полные тексты вопросов/ответов в формате аудита.
@@ -57,10 +60,12 @@ answer_status — 16, полные question/answer — ``_TEXT_LIMIT``), ина�
 
 Для уже существующих баз схема ``db_repdix`` с колонкой ``uid`` не
 совместима со старой (``id AUTO_INCREMENT`` + ``turn_id VARCHAR(32)``):
-перевод выполняется разовым скриптом ``migrate_uid_schema.py`` в корне
-проекта (копирует строки с uid из меток времени, перевязывает ссылки
+перевод выполнялся разовым скриптом ``migrate_uid_schema.py`` (копирует
+строки с uid из меток времени, перевязывает ссылки
 ``turn_feedback.turn_id → turns.uid``, атомарно меняет таблицы через
-RENAME). При ``start()`` выполняется лёгкая проверка актуальности схемы
+RENAME); скрипт отработал и удалён из репозитория — при необходимости
+восстановите его из истории git. При ``start()`` выполняется лёгкая
+проверка актуальности схемы
 (``information_schema.COLUMNS``): если колонка ``uid`` отсутствует —
 ERROR с подсказкой запустить миграцию; если нет колонок нормализации
 вопроса (``question_norm``/``question_norm_ver`` — база из старого
@@ -135,6 +140,7 @@ CREATE TABLE IF NOT EXISTS turns (
     total_tokens INT UNSIGNED NULL COMMENT 'Всего токенов за ход (сумма usage по всем вызовам LLM за ход)',
     duration_sec DOUBLE NULL COMMENT 'Длительность обработки хода в секундах',
     sqls MEDIUMTEXT NULL COMMENT 'JSON-список SQL, выполненных за ход (источник проверенного SQL для /faq approve)',
+    app_version VARCHAR(32) NULL COMMENT 'Версия приложения (APP_VERSION из app/core/settings.py) на момент записи; NULL — история до введения колонки',
     PRIMARY KEY (uid),
     KEY idx_turns_ts (ts),
     KEY idx_turns_user_id (user_id),
@@ -180,6 +186,7 @@ CREATE TABLE IF NOT EXISTS turn_feedback (
     question_preview VARCHAR(512) NULL COMMENT 'Превью вопроса (краткое саммари оценки для отчётов без JOIN)',
     rating VARCHAR(8) NOT NULL COMMENT 'Оценка ответа: up (лайк) / down (дизлайк)',
     comment MEDIUMTEXT NULL COMMENT 'Комментарий пользователя об ответе (необязательный, заполняется после оценки)',
+    app_version VARCHAR(32) NULL COMMENT 'Версия приложения (APP_VERSION из app/core/settings.py) на момент оценки; NULL — история до введения колонки',
     PRIMARY KEY (uid),
     UNIQUE KEY uq_feedback_turn_user (turn_uid, user_id),
     KEY idx_feedback_ts (ts),
@@ -209,6 +216,7 @@ CREATE TABLE IF NOT EXISTS faq_actions (
     overlap DOUBLE NULL COMMENT 'Overlap coefficient сработавшего кандидата (события матчинга)',
     threshold DOUBLE NULL COMMENT 'Порог, относительно которого интерпретируется overlap (faq_store._MIN_SIMILARITY)',
     details MEDIUMTEXT NULL COMMENT 'Дополнительный контекст (JSON): например, список объединяемых групп; updated/source_ts для approve',
+    app_version VARCHAR(32) NULL COMMENT 'Версия приложения (APP_VERSION из app/core/settings.py) на момент действия; NULL — история до введения колонки',
     PRIMARY KEY (uid),
     KEY idx_faq_actions_action (action),
     KEY idx_faq_actions_ts (ts),
@@ -241,6 +249,7 @@ CREATE TABLE IF NOT EXISTS sql_errors (
     error_type VARCHAR(32) NOT NULL COMMENT 'Тип ошибки: timeout (прерван по таймауту: серверный MAX_EXECUTION_TIME/max_statement_time или клиентский wait_for) / db_error (ошибка драйвера/БД, aiomysql.Error) / other (прочие исключения при выполнении SQL)',
     error_text MEDIUMTEXT NULL COMMENT 'Текст ошибки (кап на стороне записи)',
     duration_ms DOUBLE NULL COMMENT 'Длительность выполнения до прерывания, миллисекунды',
+    app_version VARCHAR(32) NULL COMMENT 'Версия приложения (APP_VERSION из app/core/settings.py) на момент ошибки; NULL — история до введения колонки',
     PRIMARY KEY (uid),
     KEY idx_sql_errors_ts (ts),
     KEY idx_sql_errors_error_type (error_type),
@@ -259,7 +268,7 @@ _SCHEMAS = (
 )
 
 # Проверка актуальности схемы при start(): колонка ``uid`` в ``turns`` —
-# признак схемы с uid (после migrate_uid_schema.py или fresh-создания).
+# признак схемы с uid (после разовой uid-миграции или fresh-создания).
 # Если таблица существует, а колонки uid нет — база на старой схеме
 # (id AUTO_INCREMENT + turn_id VARCHAR): CREATE TABLE IF NOT EXISTS её не
 # перестроит, а INSERT с колонкой uid падал бы на каждом ходе.
@@ -274,13 +283,14 @@ _MIGRATION_CHECK_UID = (
 # CREATE TABLE IF NOT EXISTS готовую таблицу не перестроит, а INSERT с
 # этими колонками падал бы на каждом ходе (писатель fail-soft — только
 # WARNING на запись, то есть тихая потеря телеметрии).
-_SCHEMA_REQUIRED_COLUMNS = ("question_norm", "question_norm_ver")
+_SCHEMA_REQUIRED_COLUMNS = ("question_norm", "question_norm_ver", "app_version")
 
 # Готовые части ALTER TABLE для подсказки в логе (DDL колонок — как в
 # _SCHEMA_TURNS; индекс нужен вместе с колонкой question_norm).
 _ADD_COLUMN_HINTS = {
     "question_norm": "ADD COLUMN question_norm CHAR(64) NULL",
     "question_norm_ver": "ADD COLUMN question_norm_ver SMALLINT UNSIGNED NULL",
+    "app_version": "ADD COLUMN app_version VARCHAR(32) NULL",
 }
 
 # Проверка наличия колонок нормализации: выбираем имена из списка —
@@ -300,8 +310,9 @@ INSERT INTO turns (
     uid, ts, user_id, chat_id, platform, bot_id, model,
     question, question_norm, question_norm_ver,
     answer, answer_status, steps_used, sql_count,
-    prompt_tokens, completion_tokens, total_tokens, duration_sec, sqls
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    prompt_tokens, completion_tokens, total_tokens, duration_sec, sqls,
+    app_version
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 
 
@@ -408,10 +419,10 @@ async def _check_schema_current(cur) -> None:
     каждом ходе. Два класса расхождений схемы:
 
     1. нет колонки ``uid`` — база на старой схеме (``id AUTO_INCREMENT`` +
-       ``turn_id VARCHAR(32)``): ERROR с подсказкой запустить
-       ``migrate_uid_schema.py`` (разовый скрипт в корне проекта: копирует
-       строки с uid из меток времени, перевязывает ``turn_uid`` и
-       атомарно меняет таблицы через RENAME);
+       ``turn_id VARCHAR(32)``): ERROR с подсказкой о разовой uid-миграции
+       (скрипт ``migrate_uid_schema.py`` отработал и удалён из репозитория:
+       копирует строки с uid из меток времени, перевязывает ``turn_uid`` и
+       атомарно меняет таблицы через RENAME; восстановим из истории git);
     2. нет колонок нормализации ``question_norm``/``question_norm_ver``
        (база из старого бэкапа uid-схемы): ERROR перечисляет отсутствующие
        колонки и точный ``ALTER TABLE`` для исправления, плюс напоминание
@@ -431,8 +442,9 @@ async def _check_schema_current(cur) -> None:
         if not (row and row[0]):
             logger.error(
                 "Telemetry: схема db_repdix устарела (в turns нет колонки"
-                " uid) — запустите миграцию из корня проекта:"
-                " pipenv run python migrate_uid_schema.py",
+                " uid) — нужна разовая uid-миграция; скрипт"
+                " migrate_uid_schema.py удалён из репозитория —"
+                " восстановите его из истории git и запустите из корня",
             )
             return
         await cur.execute(_MIGRATION_CHECK_COLUMNS)
@@ -449,12 +461,19 @@ async def _check_schema_current(cur) -> None:
                 ", ADD KEY idx_turns_question_norm (question_norm)"
                 if "question_norm" in missing else ""
             )
+            backfill_hint = (
+                "; затем выполните pipenv run python backfill_question_norm.py"
+                if any(
+                    name in missing
+                    for name in ("question_norm", "question_norm_ver")
+                )
+                else ""
+            )
             logger.error(
                 "Telemetry: в db_repdix.turns нет колонок: %s — запись"
                 " ходов будет падать (телеметрия деградирует молча)."
-                " Исправление: ALTER TABLE turns %s%s; затем выполните"
-                " pipenv run python backfill_question_norm.py",
-                ", ".join(missing), alters, index_hint,
+                " Исправление: ALTER TABLE turns %s%s%s",
+                ", ".join(missing), alters, index_hint, backfill_hint,
             )
     except Exception as e:
         logger.warning(
@@ -749,12 +768,12 @@ class TelemetryStore:
                 ``platform``, ``bot_id``, ``model``, ``question``,
                 ``question_norm``, ``question_norm_ver``, ``answer``,
                 ``answer_status``, ``steps_used``, ``sql_count``, токены,
-                ``duration_sec``, ``sqls``). Поле ``ts`` подставляется
-                автоматически, если не передано; ``turn_uid`` (18-значный
-                bigint из uid_gen) — ключ связи с audit.log и оценками
-                turn_feedback; отсутствует/нулевой → в turns.uid будет
-                сгенерирован собственный uid (связь с аудитом при этом
-                уже потеряна).
+                ``duration_sec``, ``sqls``, ``app_version``). Поле ``ts``
+                подставляется автоматически, если не передано; ``turn_uid``
+                (18-значный bigint из uid_gen) — ключ связи с audit.log и
+                оценками turn_feedback; отсутствует/нулевой → в turns.uid
+                будет сгенерирован собственный uid (связь с аудитом при
+                этом уже потеряна).
         """
         if not self._started or self._queue is None:
             if not self._warned_not_started:
@@ -854,6 +873,7 @@ class TelemetryStore:
             _to_int(record.get("total_tokens")),
             _to_float(record.get("duration_sec")),
             record.get("sqls"),
+            _to_text(record.get("app_version"), 32),
         )
 
     async def _insert(self, record: dict) -> None:

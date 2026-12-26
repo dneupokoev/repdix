@@ -1,5 +1,5 @@
 # app/core/faq_store.py
-dv_file_version = '261223.02'
+dv_file_version = '261226.01'
 """Курируемые FAQ-примеры «вопрос → проверенный SQL» в MySQL (схема ``db_repdix``).
 
 Админ approves примеры из отчёта ``/faq`` (команды ``/faq approve <N>``,
@@ -11,7 +11,8 @@ dv_file_version = '261223.02'
 Почему не Redis: курируемые данные не должны гибнуть при политике
 вытеснения памяти (``maxmemory-policy``); Redis остаётся только для
 эфемерных кэшей с TTL (история/память сессий). Разовый перенос старых
-ключей ``repdix:faq`` — скрипт ``migrate_faq_to_mysql.py`` в корне.
+ключей ``repdix:faq`` выполнялся скриптом ``migrate_faq_to_mysql.py``;
+он отработал и удалён из репозитория.
 
 Запись (dict, возвращаемый ``load_faq_entries``):
     {"uid": int, "question": ..., "sql": ..., "created_at": ISO,

@@ -1,5 +1,5 @@
 # tests/test_restrictions_registry.py
-dv_file_version = '261223.01'
+dv_file_version = '261224.01'
 """Тесты для app.core.restrictions_registry (кэш колонок-ограничений)."""
 
 import pytest

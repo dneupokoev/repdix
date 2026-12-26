@@ -1,5 +1,80 @@
 # Changelog
 
+## 2026-12-26
+
+### Изменено
+- Тексты `/help` (`config/help.md`) переписаны для пользователя: приветствие без технических терминов, примеры вопросов —
+  естественные бизнес-запросы (продажи, выручка, лучший день недели, записи клиентов, точки роста) вместо инструкций
+  про таблицы и схемы; убран абзац про несколько схем.
+- Описания меню Telegram-команд и приветствия `/start` (`app/interfaces/telegram_adapter.py`), справка CLI
+  (`app/interfaces/cli_adapter.py`) и описание `config/help.md` в `README.md` приведены к единому человеко-понятному стилю.
+
+### Удалено
+- `migrate_uid_schema.py` — разовая миграция `db_repdix` со старой схемы (`id AUTO_INCREMENT` +
+  `turn_id`) на uid-схему отработала (все базы переведены); скрипт удалён из репозитория, при
+  необходимости восстановим из истории git. Ссылки в `README.md`, `AGENTS.md`, `db_migrate.py`,
+  docstring'ах `app/core/telemetry.py` и `tests/test_telemetry.py` переведены в прошедшее время;
+  подсказка `_check_schema_current` (`app/core/telemetry.py`) сообщает о восстановлении скрипта
+  из истории git.
+- `migrate_faq_to_mysql.py` — разовый перенос FAQ-примеров из Redis (`repdix:faq`) в
+  `db_repdix.faq_examples` отработал; код больше не читает ключ Redis (только упоминания в
+  docstring'ах). Ссылки в `README.md`, `AGENTS.md` и `app/core/faq_store.py` переведены в
+  прошедшее время.
+
+## 2026-12-25
+
+### Добавлено
+- Единая версия приложения `APP_VERSION` (`app/core/settings.py`, формат `YYMMDD.NN`) — отображается в Telegram (`/start`, `/settings`,
+  `/help`) и в стартовом баннере CLI (`app/interfaces/telegram_adapter.py`, `app/interfaces/cli_adapter.py`, `app/core/engine.py`).
+- Версия пишется в `audit.log` (метки старта/остановки `app/main.py`, ходы и SQL-аудит `app/core/engine.py`), в `logs/manual_sql.log`
+  (`app/core/manual_sql_audit.py`) и в новые nullable-колонки `app_version VARCHAR(32) NULL` таблиц телеметрии `turns`, `turn_feedback`,
+  `faq_actions`, `sql_errors` (`app/core/telemetry.py`, `app/core/faq_journal.py`, `app/core/feedback_store.py`, `app/core/sql_error_store.py`;
+  NULL — история до введения колонки).
+- Миграция `migrations/V002__app_version_columns.sql` — добавление колонок `app_version` в существующие таблицы телеметрии; тесты
+  `tests/test_app_version.py`.
+- Скрипт `db_analysis_indexes.sql` — идемпотентные онлайн-индексы для аналитических таблиц `db_analysis` (`pbi_appointments_nomenclature`:
+  `center_name` + `appointment_date`, `appointment_date`, `month_label` + `center_name`, `appointment_year` + `appointment_month` + `center_name`,
+  `year_week` + `center_name`; `pbi_not_recording_reasons_daily`: `reason_date`, `campaign_city`(64) + `reason_date`). До этого тяжёлые срезы по дате/центру
+  шли полным сканом и упирались в лимит времени выполнения; README §4.4.
+
+### Изменено
+- Папка сборки переименована `docker/` → `for_docker/` по модели cmrtcast: `for_docker/` — бандл-исходник (`compose.yaml`, `docker_build.sh`, `.dockerignore`, `.env.example`, `dockerfiles/`, `.env`, `config/`), а `docker/` — генерируемая папка развёртывания.
+- `docker_update.sh`: `DEST_DIR` — корень развёртывания; скрипт копирует содержимое бандлов `for_*` в `DEST_DIR/<имя>` (`for_docker/` → `docker/`), плюс `app/`, `README.md`, `requirements.txt`, с исключениями `EXCLUDE_NAMES` и `rsync`.
+- `env_sync.sh`: `DOCKER_DIR` по умолчанию переведён на `for_docker/`, подсказки и сообщения обновлены.
+- `for_docker/` и документация: обновлены комментарии путей в `compose.yaml`, `.dockerignore`, `docker_build.sh`, `dockerfiles/`, `.env.example`, а также `README.md`.
+
+### Исправлено
+- **Ограничения данных не применялись из-за потери выбора в UI и перезаписи `users.yaml` при релизе.**
+  - `app/interfaces/telegram_adapter.py`: на экране выбора значений добавлена кнопка «💾 Сохранить»/«💾 Применить» (ранее выбор сохранялся только через возврат «Назад» на экран обзора и отдельное «Сохранить»; «Отмена» отбрасывала выбор). Кнопка «Назад» переименована в «◀ К полям», чтобы не выглядеть сохранением.
+  - `app/core/user_manager.py`: `set_user_restrictions` пишет в лог факт сохранения/снятия ограничений (INFO) для диагностики прод-инцидентов.
+  - `docker_update.sh`: runtime-файл `docker/config/users.yaml` (его пишет админ-панель бота) сохраняется при сборке и не перезаписывается шаблоном из `for_docker/`; остальные конфиги бандла обновляются как раньше.
+  - Регрессионные тесты: `tests/test_engine_restrictions.py` (end-to-end scope из `users.yaml` в LLM-ветке и `/sql`), `tests/test_telegram_restrictions_ui.py` (сохранение/применение с экрана значений), `tests/test_docker_update_runtime_config.py` (сохранение runtime `users.yaml`).
+
+## 2026-12-24
+
+### Исправлено
+- **Аудит проекта (код, тексты, документация):**
+  - `app/core/restrictions_registry.py`: результаты точечных проверок
+    `has_column` не кэшировались — `self._flags.get(db_name, {})` писал во
+    временный словарь, и повторные проверки одной и той же колонки снова
+    обращались к `information_schema`. Исправлено на `setdefault`.
+  - `app/core/engine.py`: распознавание отказа LLM в итоговом ответе
+    срабатывало только на «доступ запрещен» (без ё) — распространённое
+    написание «доступ запрещён» через проверку не проходило. Маркеры
+    собраны в `refusal_markers` с обоими написаниями. Регрессия:
+    `tests/test_engine_refusal_marker.py` (5 тестов: оба написания,
+    остальные маркеры и короткий отказ без замены).
+  - `app/interfaces/telegram_adapter.py`: синхронная загрузка
+    `config/roles.yaml` (`_load_roles`, без кэша) выполнялась внутри event
+    loop в двух async-обработчиках (одобрение заявок, редактор ролей);
+    вынесена в `asyncio.to_thread` — тот же приём, что у вызовов
+    `UserManager`.
+  - Документация: в примере README реальный Telegram ID заменён
+    плейсхолдером `<admin_id>`; в `config/help.md` исправлена формулировка
+    вводной фразы («вопросы на естественный язык» → «вопросы с естественного
+    языка»); в README исправлены пропуск пробела (`None —fail-closed`) и
+    команда запуска тестов (`pytest -v` → `pipenv run pytest -v`).
+
 ## 2026-12-23
 
 ### Добавлено

@@ -1,5 +1,5 @@
 # app/core/sql_error_store.py
-dv_file_version = '261207.01'
+dv_file_version = '261225.01'
 """Журнал падений SQL-запросов: таймауты и ошибки выполнения (MySQL, ``db_repdix.sql_errors``).
 
 Прерывания по таймауту (серверный ``MAX_EXECUTION_TIME``/``max_statement_time``
@@ -39,6 +39,7 @@ from datetime import datetime, timedelta
 
 import aiomysql
 
+from app.core.settings import APP_VERSION
 from app.core.uid_gen import uid_gen
 
 logger = logging.getLogger(__name__)
@@ -74,8 +75,9 @@ _TYPE_LABELS = {
 _INSERT_SQL_ERROR = """
 INSERT INTO sql_errors (
     uid, ts, turn_uid, user_id, chat_id, platform, bot_id, model,
-    db_name, source, step, sql_text, error_type, error_text, duration_ms
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    db_name, source, step, sql_text, error_type, error_text, duration_ms,
+    app_version
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 
 
@@ -202,6 +204,7 @@ async def log_sql_error(
     error_type: str,
     error_text: object = None,
     duration_ms: object = None,
+    app_version: object = APP_VERSION,
 ) -> bool:
     """Записывает падение SQL-запроса в ``sql_errors`` (fail-open).
 
@@ -228,6 +231,8 @@ async def log_sql_error(
             тип — пропуск записи с WARNING.
         error_text: текст ошибки (кап ``_ERROR_TEXT_LIMIT``).
         duration_ms: длительность выполнения до прерывания, мс.
+        app_version: версия приложения на момент ошибки (по умолчанию
+            единая ``APP_VERSION`` из app/core/settings.py).
 
     Returns:
         True — запись выполнена; False — пул не задан, неизвестный тип/
@@ -266,6 +271,7 @@ async def log_sql_error(
             error_type,
             _to_text(error_text, _ERROR_TEXT_LIMIT),
             _to_float(duration_ms),
+            _to_text(app_version, 32),
         )
         async with pool.acquire() as conn:
             async with conn.cursor() as cur:
