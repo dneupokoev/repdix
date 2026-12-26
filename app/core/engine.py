@@ -1,5 +1,5 @@
 # app/core/engine.py
-dv_file_version = '261207.19'
+dv_file_version = '261207.20'
 """Ядро repdix: диспетчер сообщений, не зависящий от мессенджера.
 
 Оценки ответов (кнопки 👍/👎 под итоговым анализом): хранение —
@@ -47,6 +47,12 @@ from app.core.feedback_store import (
     fetch_turn_meta,
     save_comment,
     save_rating,
+)
+from app.core.sql_error_store import (
+    build_error_report,
+    classify_sql_error,
+    fetch_error_report,
+    log_sql_error,
 )
 from app.core.technical_filter import is_technical, is_technical_qualified
 from app.core.uid_gen import uid_gen
@@ -1343,6 +1349,29 @@ class RepdixEngine:
                 self._log_audit(state, msg, audit_question, audit_answer)
                 return ChatResponse(text=audit_answer)
 
+            # ---------- /errors (отчёт по падениям SQL, только админ) ----------
+            if text == "/errors" or text.startswith("/errors "):
+                state.last_model_used = "algorithm (command)"
+                if self.user_manager is None or not self.user_manager.is_admin(user_id):
+                    audit_answer = "⛔ Команда /errors доступна только администратору."
+                else:
+                    parts = text.split()
+                    if len(parts) == 1:
+                        audit_answer = await self._errors_report(30)
+                    elif len(parts) == 2 and parts[1].isdigit():
+                        days = int(parts[1])
+                        if 1 <= days <= 365:
+                            audit_answer = await self._errors_report(days)
+                        else:
+                            audit_answer = "Число дней должно быть от 1 до 365."
+                    else:
+                        audit_answer = (
+                            "Использование: /errors [дней] (целое "
+                            "1–365, по умолчанию 30)."
+                        )
+                self._log_audit(state, msg, audit_question, audit_answer)
+                return ChatResponse(text=audit_answer)
+
             # ---------- /history ----------
             if text == "/history":
                 state.last_model_used = "algorithm (command)"
@@ -1749,6 +1778,25 @@ class RepdixEngine:
                         sql=audit_sql,
                         duration_ms=duration * 1000,
                         error=err_str,
+                    )
+                    # Журнал падения SQL (таймауты/ошибки) в MySQL —
+                    # запросная аналитика «где режут запросы»; fail-open,
+                    # при выключенной телеметрии pool=None → no-op.
+                    await log_sql_error(
+                        self.telemetry.pool,
+                        turn_uid=state.current_turn_uid,
+                        user_id=user_id,
+                        chat_id=msg.chat_id,
+                        platform=msg.platform,
+                        bot_id=msg.bot_id,
+                        model=state.current_model_display
+                        or state.last_model_used,
+                        db_name=state.current_db,
+                        source="manual",
+                        sql=audit_sql,
+                        error_type=classify_sql_error(e),
+                        error_text=err_str,
+                        duration_ms=duration * 1000,
                     )
                     if "timeout" in err_str.lower() or "MAX_EXECUTION_TIME" in err_str:
                         timeout_val = os.environ.get('SQL_QUERY_TIMEOUT', '15')
@@ -2290,6 +2338,27 @@ class RepdixEngine:
                                 audit_sql, duration, "error", err_str, source="llm",
                                 state=state, user_id=user_id, chat_id=msg.chat_id,
                                 tool="execute_sql",
+                            )
+                            # Журнал падения SQL (таймауты/ошибки) в MySQL —
+                            # запросная аналитика «где режут запросы»;
+                            # fail-open, при выключенной телеметрии
+                            # pool=None → no-op.
+                            await log_sql_error(
+                                self.telemetry.pool,
+                                turn_uid=state.current_turn_uid,
+                                user_id=user_id,
+                                chat_id=msg.chat_id,
+                                platform=msg.platform,
+                                bot_id=msg.bot_id,
+                                model=state.current_model_display
+                                or state.last_model_used,
+                                db_name=state.current_db,
+                                source="llm",
+                                step=step,
+                                sql=audit_sql,
+                                error_type=classify_sql_error(e),
+                                error_text=err_str,
+                                duration_ms=duration * 1000,
                             )
                             if "timeout" in err_str.lower() or "MAX_EXECUTION_TIME" in err_str:
                                 timeout_val = os.environ.get('SQL_QUERY_TIMEOUT', '15')
@@ -3039,6 +3108,33 @@ class RepdixEngine:
             logger.warning("feedback: не удалось прочитать оценки: %s", e)
             return f"Не удалось прочитать оценки: {e}"
         return build_feedback_report(data, days)
+
+    async def _errors_report(self, days: int) -> str:
+        """Собирает отчёт /errors из MySQL-телеметрии (read-only).
+
+        Отчёт по журналу падения SQL-запросов (таймауты и ошибки
+        выполнения, таблица ``db_repdix.sql_errors``, запись —
+        app/core/sql_error_store.py): счётчики по типам, разрез по БД и
+        моделям, последние события с ``turn_uid`` для сверки с ходами.
+
+        Args:
+            days: глубина периода в днях.
+
+        Returns:
+            Текст отчёта. При выключенной телеметрии — внятное сообщение
+            (команда не падает).
+        """
+        if not self.telemetry.enabled:
+            return (
+                "Телеметрия пуста или выключена: подключение к MySQL "
+                "(db_repdix) не установлено."
+            )
+        try:
+            data = await fetch_error_report(self.telemetry.pool, days)
+        except Exception as e:
+            logger.warning("errors: не удалось прочитать журнал SQL-ошибок: %s", e)
+            return f"Не удалось прочитать журнал SQL-ошибок: {e}"
+        return build_error_report(data, days)
 
     async def _faq_approve(self, index: int, user_id: str) -> str:
         """Одобряет группу вопросов как FAQ-пример «вопрос → проверенный SQL».

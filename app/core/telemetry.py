@@ -1,5 +1,5 @@
 # app/core/telemetry.py
-dv_file_version = '261207.17'
+dv_file_version = '261207.18'
 """Внутренняя телеметрия ходов диалога в MySQL/MariaDB (схема ``db_repdix``).
 
 Каждый обработанный ход (ответ LLM, команда, ошибка) пишется одной строкой
@@ -18,10 +18,11 @@ dv_file_version = '261207.17'
 При ``start()`` создаются все таблицы схемы db_repdix: ``turns`` (журнал
 ходов), ``faq_examples`` (курируемые FAQ-примеры «вопрос → проверенный
 SQL», CRUD — app/core/faq_store.py), ``turn_feedback`` (оценки ответов
-👍/👎 с комментариями, CRUD — app/core/feedback_store.py) и
+👍/👎 с комментариями, CRUD — app/core/feedback_store.py),
 ``faq_actions`` (журнал действий по /faq и разметка матчинга, запись —
-app/core/faq_journal.py). TelemetryStore
-— единая точка владения схемой и пулом БД телеметрии.
+app/core/faq_journal.py) и ``sql_errors`` (журнал падения SQL-запросов:
+таймауты и ошибки выполнения, запись — app/core/sql_error_store.py).
+TelemetryStore — единая точка владения схемой и пулом БД телеметрии.
 
 Подключение — отдельный пул aiomysql (не DBManager: другая целевая БД, RBAC
 к ней не применяется). Настройки из переменных окружения ``DB_REPDIX_*``
@@ -215,12 +216,46 @@ CREATE TABLE IF NOT EXISTS faq_actions (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Журнал действий по /faq и разметка матчинга: approve/merge/split групп и метки похожести/непохожести вопросов; единственный сигнал о том, какие пары люди считают похожими'
 """
 
+# Журнал падения SQL-запросов: таймауты и ошибки выполнения (запись —
+# app/core/sql_error_store.py::log_sql_error). До введения таблицы
+# прерывания по таймауту (MAX_EXECUTION_TIME/max_statement_time/
+# клиентский wait_for) и прочие ошибки execute_query жили только в
+# audit.log (engine._log_sql_audit, ротируется) и в tool-сообщениях LLM:
+# в запросной телеметрии их не было вовсе. Append-only: записи не
+# обновляются и не удаляются; запись — fail-open (ошибка
+# журналирования не роняет основной сценарий).
+_SCHEMA_SQL_ERRORS = """
+CREATE TABLE IF NOT EXISTS sql_errors (
+    uid BIGINT UNSIGNED NOT NULL COMMENT 'UID записи (app/core/uid_gen.py; суррогатный id AUTO_INCREMENT не используется)',
+    ts DATETIME(6) NOT NULL COMMENT 'Метка времени события (локальное время, микросекунды)',
+    turn_uid BIGINT UNSIGNED NULL COMMENT 'Ход телеметрии, породивший ошибку (ссылка на turns.uid; NULL — не привязано/история утеряна)',
+    user_id BIGINT NULL COMMENT 'ID пользователя на платформе источника (str -> int на границе записи)',
+    chat_id BIGINT NULL COMMENT 'ID чата (отрицательный для групповых переписок)',
+    platform VARCHAR(16) NULL COMMENT 'Источник хода: адаптер мессенджера (telegram/cli/...); NULL — не определён',
+    bot_id VARCHAR(64) NULL COMMENT 'Инстанс внутри канала: @username Telegram-бота; NULL — CLI/не определён',
+    model VARCHAR(128) NULL COMMENT 'Модель хода (фактическое имя model_name из models.yaml; для команд — algorithm (command))',
+    db_name VARCHAR(64) NULL COMMENT 'Целевая БД, в которой выполнялся запрос',
+    source VARCHAR(16) NOT NULL COMMENT 'Источник запроса: llm (tool_call agent loop) / manual (команда /sql)',
+    step SMALLINT UNSIGNED NULL COMMENT 'Номер шага Agent Loop на момент ошибки; NULL — ручной /sql (вне цикла) или неизвестен',
+    sql_text MEDIUMTEXT NULL COMMENT 'Текст упавшего SQL (кап на стороне записи)',
+    error_type VARCHAR(32) NOT NULL COMMENT 'Тип ошибки: timeout (прерван по таймауту: серверный MAX_EXECUTION_TIME/max_statement_time или клиентский wait_for) / db_error (ошибка драйвера/БД, aiomysql.Error) / other (прочие исключения при выполнении SQL)',
+    error_text MEDIUMTEXT NULL COMMENT 'Текст ошибки (кап на стороне записи)',
+    duration_ms DOUBLE NULL COMMENT 'Длительность выполнения до прерывания, миллисекунды',
+    PRIMARY KEY (uid),
+    KEY idx_sql_errors_ts (ts),
+    KEY idx_sql_errors_error_type (error_type),
+    KEY idx_sql_errors_turn_uid (turn_uid)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Журнал падения SQL-запросов: таймауты и ошибки выполнения execute_query; запросная телеметрия о том, где и как часто режут полезные запросы (отчёт /errors)'
+"""
+
 # Все DDL схемы db_repdix, выполняемые при start() (порядок: Turns, FAQ,
-# Feedback, Journal). turn_feedback — третьей, faq_actions — четвёртой: на
-# порядок executed в тестах телеметрии он не влияет, но логически группы
-# идут «журнал → курируемое → оценки → действия».
+# Feedback, Journal, SQL Errors). turn_feedback — третьей, faq_actions —
+# четвёртой, sql_errors — пятой: на порядок executed в тестах телеметрии
+# он не влияет, но логически группы идут «журнал → курируемое → оценки →
+# действия → падения SQL».
 _SCHEMAS = (
     _SCHEMA_TURNS, _SCHEMA_FAQ, _SCHEMA_FEEDBACK, _SCHEMA_FAQ_ACTIONS,
+    _SCHEMA_SQL_ERRORS,
 )
 
 # Проверка актуальности схемы при start(): колонка ``uid`` в ``turns`` —
@@ -618,8 +653,8 @@ class TelemetryStore:
 
     async def start(self) -> None:
         """Создаёт пул, схемы всех таблиц db_repdix (``turns``,
-        ``faq_examples``, ``turn_feedback``, ``faq_actions``) и запускает
-        фоновый таск-писатель.
+        ``faq_examples``, ``turn_feedback``, ``faq_actions``,
+        ``sql_errors``) и запускает фоновый таск-писатель.
 
         Идемпотентна: повторный вызов ничего не делает. Fail-soft: при
         отсутствии конфигурации или ошибке подключения/создания схем пишет

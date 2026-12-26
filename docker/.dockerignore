@@ -1,0 +1,27 @@
+# docker/.dockerignore
+#
+# Build context = docker/ (см. compose.yaml: APP_CONTEXT/REDIS_CONTEXT = ./).
+# app.dockerfile копирует в образ только requirements.txt, app/ и README.md,
+# redis.dockerfile — dockerfiles/redis.conf. Всё остальное в контекст не нужно:
+# исключаем, чтобы секреты и локальные конфиги не улетали в демон при сборке
+# и чтобы не раздувать контекст.
+#
+# НЕ исключаем: app/, requirements.txt, README.md, dockerfiles/ (нужны сборке).
+
+# Секреты и локальные конфиги (в образ не копируются, но были бы в контексте)
+.env
+.env.example
+config/
+
+# Артефакты сборки и рантайм-данные
+app_old/
+logs/
+data/
+redis/
+
+# Кэши и служебное
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.git/
+.aider*

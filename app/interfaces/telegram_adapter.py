@@ -1,5 +1,5 @@
 # app/interfaces/telegram_adapter.py
-dv_file_version = '261207.08'
+dv_file_version = '261207.09'
 """Telegram-адаптер на aiogram 3
 
 Оценка ответов (кнопки 👍/👎 под итоговым анализом): callback'и rate_*/
@@ -257,7 +257,7 @@ def _split_long_text(text: str, max_length: int = MAX_MESSAGE_LENGTH) -> list[st
 SERVICE_COMMANDS = {
     "/start", "/help", "/stop", "/history", "/compact",
     "/tokens", "/clear", "/settings", "/db", "/model",
-    "/models", "/sql", "/faq", "/feedback",
+    "/models", "/sql", "/faq", "/feedback", "/errors",
     "/remember", "/memory", "/forget", "/reset",
 }
 

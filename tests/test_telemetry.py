@@ -1,7 +1,7 @@
 # tests/test_telemetry.py
 from __future__ import annotations
 
-dv_file_version = '261207.16'
+dv_file_version = '261207.17'
 """Тесты внутренней телеметрии ходов (MySQL db_repdix) и её интеграции в engine.
 
 Покрытие (живые БД и сеть не используются — aiomysql заменён моками):
@@ -161,7 +161,7 @@ def _msg(text: str) -> ChatMessage:
 
 @pytest.mark.asyncio
 async def test_start_creates_pool_and_schema(pools):
-    """start() создаёт пул из env DB_REPDIX_* и схемы turns + faq_examples + turn_feedback + faq_actions."""
+    """start() создаёт пул из env DB_REPDIX_* и схемы turns + faq_examples + turn_feedback + faq_actions + sql_errors."""
     store = TelemetryStore()
     await store.start()
     try:
@@ -243,13 +243,28 @@ async def test_start_creates_pool_and_schema(pools):
         assert "idx_faq_actions_action" in journal_ddl
         assert "idx_faq_actions_ts" in journal_ddl
         assert "COMMENT='Журнал действий по /faq" in journal_ddl
+        # Пятая таблица — sql_errors (журнал падения SQL-запросов:
+        # таймауты и ошибки выполнения, запись в
+        # app/core/sql_error_store.py, отчёт /errors).
+        errors_ddl = pool.executed[4][0]
+        assert errors_ddl.startswith("CREATE TABLE IF NOT EXISTS sql_errors")
+        assert "uid BIGINT UNSIGNED NOT NULL" in errors_ddl
+        assert "turn_uid BIGINT UNSIGNED NULL" in errors_ddl
+        assert "source VARCHAR(16) NOT NULL" in errors_ddl
+        assert "step SMALLINT UNSIGNED NULL" in errors_ddl
+        assert "error_type VARCHAR(32) NOT NULL" in errors_ddl
+        assert "error_text MEDIUMTEXT NULL" in errors_ddl
+        assert "duration_ms DOUBLE NULL" in errors_ddl
+        assert "idx_sql_errors_ts" in errors_ddl
+        assert "idx_sql_errors_error_type" in errors_ddl
+        assert "COMMENT='Журнал падения SQL-запросов" in errors_ddl
         # Проверка актуальности схемы: information_schema.COLUMNS для
         # колонки uid (мок fetchone → None: колонки нет → ERROR с
         # подсказкой миграции; ALTER не выполняется — схему меняет
         # внешний migrate_uid_schema.py).
-        assert pool.executed[4][0].startswith(
+        assert pool.executed[5][0].startswith(
             "SELECT COUNT(*) FROM information_schema.COLUMNS")
-        assert len(pool.executed) == 5  # без ALTER: схема только читается
+        assert len(pool.executed) == 6  # без ALTER: схема только читается
     finally:
         await store.close()
     assert pools.pools[0].closed

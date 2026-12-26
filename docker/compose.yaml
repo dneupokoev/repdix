@@ -1,29 +1,26 @@
 # compose.yaml
 #
-# Файл рассчитан на запуск ИЗ КОРНЯ репозитория (/opt/dix/repdix/):
-#   cd /opt/dix/repdix
-#   docker compose up -d --build
-#   # или
-#   ./docker_build.sh
-#
-# Все пути ниже можно переопределить переменными окружения (с дефолтами для корня).
-# Если вы запускаете из другой директории — используйте эти переменные,
-# чтобы пути указывали на корень.
-#   ENV_FILE         — путь к .env (по умолчанию ./.env)
-#   APP_CONTEXT      — build context для app (по умолчанию ./ = корень репо)
-#   CONFIG_DIR       — каталог config (по умолчанию ./config)
-#   LOGS_DIR         — каталог logs (по умолчанию ./logs)
-#   DATA_DIR         — каталог data (по умолчанию ./data)
-#   REDIS_CONTEXT    — build context для redis (по умолчанию ./ = корень)
-#   REDIS_DATA_DIR   — каталог данных redis (по умолчанию ./redis/data)
-#
 # ВАЖНО: docker compose резолвит ОТНОСИТЕЛЬНЫЕ пути в env_file,
-# volumes и build.context ОТНОСИТЕЛЬНО ЭТОГО файла (compose.yaml),
-# а не относительно cwd.
+# volumes и build.context ОТНОСИТЕЛЬНО ЭТОГО файла (docker/compose.yaml),
+# а не относительно cwd. Поэтому дефолты указывают на docker/*:
+#   ENV_FILE         — путь к .env (по умолчанию ./.env = docker/.env)
+#   APP_CONTEXT      — build context для app (по умолчанию ./ = docker/)
+#   CONFIG_DIR       — каталог config (по умолчанию ./config = docker/config)
+#   LOGS_DIR         — каталог logs (по умолчанию ./logs = docker/logs)
+#   DATA_DIR         — каталог data (по умолчанию ./data = docker/data)
+#   REDIS_CONTEXT    — build context для redis (по умолчанию ./ = docker/)
+#   REDIS_DATA_DIR   — каталог данных redis (по умолчанию ./redis/data = docker/redis/data)
+# Все пути можно переопределить переменными окружения (абсолютными или
+# относительными — они тоже резолвятся от каталога compose.yaml).
+#
+# Запуск — из любой директории:
+#   ./docker/docker_build.sh
+#   # или
+#   docker compose -f docker/compose.yaml up -d --build
 services:
   redis:
     build:
-      # context: ./ (по умолчанию, относительно compose.yaml = корень)
+      # context: ./ (по умолчанию, относительно compose.yaml = docker/)
       context: ${REDIS_CONTEXT:-./}
       dockerfile: dockerfiles/redis.dockerfile
       # network: host — чтобы при сборке был доступ к интернету (если понадобится pip/apt)
@@ -58,8 +55,9 @@ services:
 
   app:
     build:
-      # context: ./ (по умолчанию, относительно compose.yaml = корень репо).
-      # В корне лежат app/ и requirements.txt — их и копирует app.dockerfile.
+      # context: ./ (по умолчанию, относительно compose.yaml = docker/).
+      # В docker/ должны лежать app/ и requirements.txt (их готовит
+      # docker_update.sh) — их и копирует app.dockerfile.
       context: ${APP_CONTEXT:-./}
       # dockerfile: dockerfiles/app.dockerfile (относительно context)
       dockerfile: dockerfiles/app.dockerfile
@@ -71,14 +69,14 @@ services:
     restart: always
     stop_grace_period: 60s
     stop_signal: SIGTERM
-    # env_file: ./.env (по умолчанию, относительно compose.yaml = корень .env).
+    # env_file: ./.env (по умолчанию, относительно compose.yaml = docker/.env).
     env_file: ${ENV_FILE:-./.env}
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_PASSWORD=${REDIS_PASSWORD}
     volumes:
-      # По умолчанию ./config (корень репо).
+      # По умолчанию ./config = docker/config.
       - ${CONFIG_DIR:-./config}:/app/config
       - ${LOGS_DIR:-./logs}:/app/logs
       - ${DATA_DIR:-./data}:/app/data

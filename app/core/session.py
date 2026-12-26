@@ -1,5 +1,5 @@
 # app/core/session.py
-dv_file_version = '261207.06'
+dv_file_version = '261207.07'
 """Состояние сессии пользователя для repdix."""
 
 import asyncio
@@ -35,7 +35,10 @@ class SessionState:
         current_task: Ссылка на фоновую задачу (для /stop).
         last_sqls: Последние выполненные SQL (для контекста, не в history).
         summary: Краткое резюме старого диалога (auto-compact).
-        long_term_facts: Задел на долговременную память (пока не используется).
+        long_term_facts: Долговременная память — постоянные факты
+            пользователя (/remember, /memory, /forget, /reset). Хранится
+            в сессии и Redis (ключ ``repdix:memory:{user_id}``, TTL 30
+            дней); факты подмешиваются в системный промпт LLM-ветки.
         last_access: time.monotonic() последнего обращения (для TTL).
         current_turn_uid: 18-значный uid текущего вопроса (turn),
             генерируется app/core/uid_gen.py (unix-время в 1/100 с +
