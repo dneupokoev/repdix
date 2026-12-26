@@ -1,5 +1,5 @@
 # app/core/faq_store.py
-dv_file_version = '261207.04'
+dv_file_version = '261223.02'
 """Курируемые FAQ-примеры «вопрос → проверенный SQL» в MySQL (схема ``db_repdix``).
 
 Админ approves примеры из отчёта ``/faq`` (команды ``/faq approve <N>``,
@@ -29,7 +29,9 @@ rollback (таблица остаётся прежней) и False. При не�
 Эти примеры используются при сборке промпта (инъекция «проверенные
 запросы» для похожих вопросов, app/core/engine.py).
 
-Матчинг — только лексический overlap с порогом ``_MIN_SIMILARITY``
+Матчинг — только лексический overlap с порогом
+(fallback ``_MIN_SIMILARITY``; источник истины — ``FAQ`` в
+app/core/settings.py)
 (эмбеддинги не используются: на малой выборке overlap точнее и
 интерпретируемее). Ядро оценки общее у подбора для инжекта
 (``find_similar_faq``) и наблюдаемости (``describe_faq_matches`` —
@@ -43,6 +45,7 @@ import logging
 from datetime import datetime
 
 from app.core.faq_report import normalize_question, question_norm_key
+from app.core.settings import get_settings
 from app.core.uid_gen import uid_gen
 
 logger = logging.getLogger(__name__)
@@ -236,6 +239,7 @@ def make_faq_entry(question: str, sql: str, user_id: str,
 # доля общих токенов от меньшего множества. 0.5 — «половина слов совпала»:
 # «кто работал на прошлой неделе» ≈ «кто работал на прошлой месяце»,
 # но «сколько строк в таблицах» ≠ «кто работал».
+# Fallback; источник истины — app/core/settings.py, FAQ["min_similarity"].
 _MIN_SIMILARITY = 0.5
 
 
@@ -249,7 +253,8 @@ def _scored_matches(question: str, entries: list[dict],
     """Оценивает похожесть записей FAQ с вопросом — общее ядро подбора.
 
     Чистая функция: overlap coefficient нормализованных токенов
-    (``_token_set``), отбор с порогом ``_MIN_SIMILARITY``, сортировка по
+    (``_token_set``), отбор с порогом (settings.py FAQ["min_similarity"],
+    fallback ``_MIN_SIMILARITY``), сортировка по
     убыванию оценки (при равенстве — порядок входа сохраняется), не более
     ``limit`` пар. Используется и подбором для инжекта
     (``find_similar_faq``), и наблюдаемостью (``describe_faq_matches``) —
@@ -264,6 +269,7 @@ def _scored_matches(question: str, entries: list[dict],
         Пары (overlap, запись) по убыванию оценки; пустой список при
         пустом вопросе/лимите или когда ни одна запись не прошла порог.
     """
+    threshold = get_settings().get_float("faq", "min_similarity", _MIN_SIMILARITY)
     question_tokens = _token_set(question)
     if not question_tokens or limit <= 0:
         return []
@@ -278,7 +284,7 @@ def _scored_matches(question: str, entries: list[dict],
             len(question_tokens & entry_tokens)
             / min(len(question_tokens), len(entry_tokens))
         )
-        if score >= _MIN_SIMILARITY:
+        if score >= threshold:
             scored.append((score, entry))
     scored.sort(key=lambda pair: pair[0], reverse=True)
     return scored[:limit]
@@ -321,8 +327,8 @@ def describe_faq_matches(question: str, entries: list[dict],
     - ``entry`` — запись FAQ-примера (ссылка на элемент ``entries``;
       ``question``/``uid`` кандидата);
     - ``overlap`` — overlap coefficient пары;
-    - ``threshold`` — порог ``_MIN_SIMILARITY``, относительно которого
-      интерпретируется overlap;
+    - ``threshold`` — порог (settings.py FAQ["min_similarity"], fallback
+      ``_MIN_SIMILARITY``), относительно которого интерпретируется overlap;
     - ``question_norm`` — нормализованный ключ входящего вопроса
       (``question_norm_key`` — существующая функция нормализации, без
       дублирования);
@@ -343,11 +349,12 @@ def describe_faq_matches(question: str, entries: list[dict],
         Список словарей матча (пустой — как у ``find_similar_faq``).
     """
     question_norm = question_norm_key(question)
+    threshold = get_settings().get_float("faq", "min_similarity", _MIN_SIMILARITY)
     return [
         {
             "entry": entry,
             "overlap": score,
-            "threshold": _MIN_SIMILARITY,
+            "threshold": threshold,
             "question_norm": question_norm,
             "candidate_norm": question_norm_key(
                 str(entry.get("question") or "")

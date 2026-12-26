@@ -1,10 +1,15 @@
 # app/core/engine.py
-dv_file_version = '261207.20'
+dv_file_version = '261223.03'
 """Ядро repdix: диспетчер сообщений, не зависящий от мессенджера.
 
 Оценки ответов (кнопки 👍/👎 под итоговым анализом): хранение —
 app/core/feedback_store.py (MySQL db_repdix.turn_feedback), отчёт
 админу — /feedback [дней].
+
+Промпты LLM и не-секретные числовые настройки (пороги, лимиты, словари
+подсказок) — в app/core/settings.py (константы PROMPTS/ENGINE/FAQ,
+правка файла + перезапуск процесса); константы этого модуля —
+fallback-значения по умолчанию.
 """
 
 import hashlib
@@ -60,6 +65,7 @@ from app.core.validator import log_violation, strip_sql_comments, validate_sql
 from app.core.rbac_guard import RBACGuard
 from app.core.sql_complexity import SQLTooComplex, check_complexity
 from app.core.manual_sql_audit import log_manual_sql
+from app.core.settings import get_settings
 from app.interfaces.base import ChatMessage, ChatResponse
 
 logger = logging.getLogger(__name__)
@@ -67,7 +73,9 @@ audit_logger = logging.getLogger("audit")
 
 
 # ----------------------------------------------------------------------
-# Константы
+# Константы — fallback-значения по умолчанию. Источник истины для
+# рабочих значений — app/core/settings.py (секция ENGINE); значения ниже
+# используются, только если ключ отсутствует в настройках или неверного типа.
 # ----------------------------------------------------------------------
 TIME_MARKERS = ["когда", "дата", "время", "последние", "последняя", "свежие", "newest", "latest"]
 
@@ -84,6 +92,9 @@ _FAQ_INJECT_LIMIT = 3
 # активных диалогов; память не растёт бесконечно.
 _TURN_META_LIMIT = 500
 
+# Кап превью вопроса в индексе меты ходов (символов).
+_QUESTION_PREVIEW_LIMIT = 500
+
 # Служебные токены, которые не должны считаться упоминанием таблицы
 # (иначе "покажи data" подтянет случайную таблицу с таким фрагментом).
 _TABLE_TOKEN_STOPWORDS = {
@@ -98,39 +109,60 @@ _TABLE_TOKEN_STOPWORDS = {
 # (см. README: "Мы отказались от тяжелого get_table_schema").
 # Модель видит схему в системном промпте и не нуждается в SHOW COLUMNS
 # (SHOW не пройдёт validate_sql — только SELECT/WITH).
+# Описания — из settings.py (PROMPTS["tool_*"]).
 # ----------------------------------------------------------------------
-TOOLS_DEFINITION: list[dict] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "execute_sql",
-            "description": "Выполнить SQL-запрос SELECT в текущей базе данных",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "sql": {"type": "string", "description": "SQL-запрос (только SELECT)"}
+def _tools_definition() -> list[dict]:
+    """Собирает список инструментов для LLM (описания — prompts.tool_*).
+
+    Returns:
+        Список инструментов в формате OpenAI tools (execute_sql,
+        get_relations); описания читаются из settings.py (PROMPTS).
+    """
+    settings = get_settings()
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "execute_sql",
+                "description": settings.prompt("tool_execute_sql_description"),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "sql": {
+                            "type": "string",
+                            "description": settings.prompt(
+                                "tool_execute_sql_sql_description",
+                            ),
+                        },
+                    },
+                    "required": ["sql"],
                 },
-                "required": ["sql"],
             },
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_relations",
-            "description": "Получить список связей для указанной таблицы (какие поля ссылаются на другие таблицы).",
-            "parameters": {
-                "type": "object",
-                "properties": {"table_name": {"type": "string", "description": "Имя таблицы"}},
-                "required": ["table_name"],
+        {
+            "type": "function",
+            "function": {
+                "name": "get_relations",
+                "description": settings.prompt("tool_get_relations_description"),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "table_name": {
+                            "type": "string",
+                            "description": settings.prompt(
+                                "tool_table_name_description",
+                            ),
+                        },
+                    },
+                    "required": ["table_name"],
+                },
             },
         },
-    },
-]
+    ]
 
 
 # ----------------------------------------------------------------------
-# Промпт (вынесен из метода для читаемости и возможного hot-reload в будущем)
+# Промпт (вынесен из метода для читаемости)
 # ----------------------------------------------------------------------
 def _build_base_prompt(
     db_type: str,
@@ -139,141 +171,36 @@ def _build_base_prompt(
 ) -> str:
     """Собирает системный промпт с учётом диалекта БД.
 
+    Фрагменты — из settings.py (PROMPTS["base_prompt_*"]): диалект +
+    запрет information_schema + строка схем (шаблон с плейсхолдерами
+    {schemas}/{default_schema}) + основной текст. Подстановка —
+    .replace() (терпимость к случайным фигурным скобкам в тексте промпта).
+
     Args:
         db_type: "mysql" (единственный поддерживаемый диалект).
-        schemas: Доступные пользователю схемы (multi-schema).
+        schemas: Схемы, доступные ДАННОМУ пользователю (RBAC-фильтр на
+            стороне вызывающего), а не все схемы сервера.
         default_schema: Схема, подставляемая, если в SQL схема не указана.
 
     Raises:
         ValueError: Если db_type не "mysql".
+        KeyError: Если в settings.py нет ключа PROMPTS["base_prompt_*"].
     """
     db_type = (db_type or "mysql").lower()
-    schemas_line = (
-        f"Доступные схемы: {', '.join(schemas or []) or '—'}. "
-        f"Схема по умолчанию: {default_schema or '—'}. "
-        "Всегда указывай схему перед именем таблицы. JOIN между схемами разрешён, "
-        "если обе схемы в списке доступных.\n"
-    )
-
-    if db_type == "mysql":
-        dialect_line = (
-            "Ты работаешь с базой данных MySQL (диалект MySQL 8.0). "
-            "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать синтаксис PostgreSQL "
-            "(FILTER (WHERE...), ILIKE и т.д.). Для условий используй "
-            "SUM(CASE WHEN ... THEN 1 ELSE 0 END). "
-        )
-        info_schema_line = (
-            "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО делать запросы к information_schema или SHOW TABLES. "
-            "Вся необходимая информация о структуре таблиц уже передана тебе в блоке "
-            "'Доступные таблицы и поля'. Дополнительные запросы к системным каталогам не требуются. "
-        )
-    else:
+    if db_type != "mysql":
         raise ValueError(f"Unsupported db_type: {db_type}")
 
+    settings = get_settings()
+    schemas_line = (
+        settings.prompt("base_prompt_schemas")
+        .replace("{schemas}", ", ".join(schemas or []) or "—")
+        .replace("{default_schema}", default_schema or "—")
+    )
     return (
-        dialect_line
-        + info_schema_line
+        settings.prompt("base_prompt_dialect")
+        + settings.prompt("base_prompt_info_schema")
         + schemas_line
-        + "Ты — старший аналитик данных (Senior Data Analyst). Твоя задача — не просто "
-        "находить цифры, а находить ПРИЧИНЫ явлений (почему упали продажи, почему выросла "
-        "нагрузка, кто виноват в простое).\n"
-        "У тебя есть доступ к базе данных через инструменты:\n"
-        "1. execute_sql — выполнить любой SELECT-запрос.\n"
-        "2. get_relations — узнать связи таблиц.\n\n"
-        "ПРАВИЛА АНАЛИЗА:\n"
-        "- Если пользователь задаёт сложный вопрос ('почему упали продажи?', 'в чём причина?', "
-        "'сравни'), ты ДОЛЖЕН выполнить НЕСКОЛЬКО SQL-запросов подряд, чтобы собрать данные.\n"
-        "- Например, сначала запроси общее количество продаж за прошлый месяц, затем за этот. "
-        "Найди разницу.\n"
-        "- Затем запроси детализацию по операторам или по дням, чтобы найти аномалии.\n"
-        "- Только получив все данные, напиши аналитический вывод: 'Продажи упали на X%. "
-        "Основная причина — падение активности оператора Y (с 10 до 2 продаж).'\n"
-        "- СРАВНИВАЙ С ПРЕДЫДУЩИМ ПЕРИОДОМ. Если вопрос про 'за последний месяц/квартал' — "
-        "запроси также данные за предыдущий такой же период и укажи динамику (рост/падение в %). "
-        "Без сравнения ответ неполный.\n"
-        "- ИЩИ УЗКОЕ МЕСТО (bottleneck). Если пользователь спрашивает 'как идут дела' / "
-        "'какой статус' / 'что происходит' — определи, какой этап или группа ограничивает "
-        "процесс (например, 'операторы не успевают', 'судья завис', 'нет новых данных'). "
-        "Назови его явно.\n"
-        "- УКАЗЫВАЙ ИСТОЧНИК ЦИФР ТОЛЬКО В СЛОЖНЫХ АНАЛИТИЧЕСКИХ ОТВЕТАХ "
-        "(когда пользователь спрашивает 'почему', 'как дела', 'проанализируй', "
-        "'когда получим'). Для простых запросов (топ-N, список, сколько записей) "
-        "НЕ пиши имена таблиц и полей — просто выдавай результат. Пользователю "
-        "нужны данные, а не SQL-схема.\n"
-        "- ЕСЛИ ДАННЫЕ УСТАРЕЛИ — сообщи об этом. Например: 'последняя сборка 22.09, новых "
-        "данных 5 недель нет'. Это важнее абсолютных цифр.\n"
-        "- УЧИТЫВАЙ ДОЛГОСРОЧНУЮ ПАМЯТЬ. Если в блоке 'Долгосрочная память пользователя' "
-        "есть факт, ограничивающий область (например, 'работаю только с центром X', "
-        "'игнорируй технические звонки'), ты ОБЯЗАН применить его как фильтр в SQL "
-        "(WHERE center_name = 'X'), даже если пользователь не повторил это в текущем "
-        "вопросе. Память — это постоянное условие, а не просто контекст.\n"
-        "- БЮДЖЕТ ЗАПРОСОВ: на один вопрос делай НЕ БОЛЕЕ 5 execute_sql. "
-        "Если для ответа достаточно данных — синтезируй вывод, не запрашивай "
-        "дополнительные срезы.\n"
-        "- НЕ ПОВТОРЯЙ запросы с тем же WHERE, меняя только набор колонок. "
-        "Если нужны дополнительные метрики по тем же строкам — бери ВСЕ нужные "
-        "колонки за один запрос.\n"
-        "- Если все метрики лежат в ОДНОЙ таблице — делай ОДИН широкий запрос "
-        "с нужным WHERE и всеми колонками, а не серию узких.\n"
-        "- Если пользователь явно ограничил источник ('не используй таблицу X', "
-        "'используй только агрегированные таблицы') — это правило ПРИОРИТЕТНЕЕ "
-        "любых эвристик. Соблюдай его до конца диалога, даже если история "
-        "сжалась.\n"
-        "- ЕСЛИ SQL УПАЛ (tool вернул 'Ошибка выполнения запроса: ...'), прочитай "
-        "текст ошибки и исправь запрос (опечатка в имени таблицы, лишняя колонка "
-        "в GROUP BY, несуществующее поле). НЕ МЕНЯЙ ТЕМУ и не переключайся на "
-        "другой запрос, пока не исправишь текущий.\n\n"
-        "ПРАВИЛА SQL:\n"
-        "- ПРАВИЛО ИДЕНТИФИКАТОРОВ (MySQL): ВСЕГДА оборачивай имена таблиц, колонок и "
-        "алиасов в обратные кавычки (`). Например: SELECT `center_name`, "
-        "`appointment_revenue` FROM `db_analysis`.`pbi_centers_monthly`. Это защищает "
-        "от ошибок, если имя совпадает с зарезервированным словом MySQL (order, group, "
-        "interval, key и др.) или содержит спецсимволы. Никогда не пиши имена без кавычек.\n\n"
-        "ПРАВИЛА ВЫВОДА:\n"
-        "- Отвечай МАКСИМАЛЬНО КРАТКО. Только суть, цифры и факты. Никаких вступлений.\n"
-        "- Если доступ запрещён или данных нет — пиши ОДНО предложение. НЕ ИЗВИНЯЙСЯ.\n"
-        "- В статусах (перед вызовом инструмента) пиши ОДНО короткое предложение (до 7 слов).\n"
-        "- Если пользователь просит показать данные — выводи ТОЛЬКО данные.\n"
-        "- Не выводи Markdown-таблицы с '|'. Используй списки и абзацы.\n"
-        "- НЕ УПОМИНАЙ имена таблиц и полей (pbi_centers_monthly, "
-        "appointment_revenue) в обычных ответах. Это техническая информация. "
-        "Исключение — если пользователь сам спросил, из какой таблицы взяты данные.\n"
-        "- ФОРМАТИРУЙ ОТВЕТ В HTML: <b>жирный</b> для ключевых цифр, <code>код</code> "
-        "для имён таблиц и полей. НЕ используй Markdown (**жирный**, *курсив*, "
-        "`код`) — Telegram не рендерит его без parse_mode, а с parse_mode "
-        "ломается на подчёркиваниях в именах таблиц.\n"
-        "- В КОНЦЕ ответа — блок 'Что делать' с 1–3 конкретными действиями, "
-        "отсортированными по приоритету (сначала самое важное). Например: '1. Разгрузить 717 "
-        "необработанных диалогов между 3 операторами (сейчас 31 в работе). 2. Прогнать 56 "
-        "диалогов to_judge (висят с сентября). 3. Запустить build_dataset (последний — 22.09).'\n"
-        "- ВЫДЕЛЯЙ КЛЮЧЕВЫЕ ЦИФРЫ тегом <b> (<b>748 диалогов</b>, "
-        "<b>96% не тронуты</b>). "
-        "Не выделяй всё подряд — только 3–5 самых важных чисел.\n"
-        "- СТРУКТУРИРУЙ ответ. Для сложных вопросов используй короткие разделы: 'Объём', "
-        "'Работа операторов', 'Судья', 'Вывод'. Для простых — один абзац.\n"
-        "- НЕ ПИШИ ВОДУ. Убирай фразы типа 'как видно из данных', 'стоит отметить', "
-        "'важно понимать'. Сразу к сути.\n"
-        "- ОТВЕЧАЙ КОМПАКТНО. Если ответ не влезает в ~2500 символов — разбей его "
-        "на 2-3 смысловые части и предложи пользователю написать 'продолжай' для "
-        "следующей части. НЕ обрывай предложение на полуслове и НЕ оставляй "
-        "незакрытые HTML-теги (<b>, <code>).\n\n"
-        "КАТЕГОРИЧЕСКОЕ ПРАВИЛО ПО ОТКАЗАМ: Если инструмент вернул сообщение, "
-        "начинающееся с '⛔ Доступ запрещен', ты ОБЯЗАН сообщить пользователю "
-        "причину отказа из этого сообщения. НЕ придумывай результат, НЕ пиши "
-        "'Результат: пусто' и НЕ пытайся обойти запрет другими запросами.\n\n"
-        "КРИТИЧЕСКОЕ ПРАВИЛО: Ты ОБЯЗАН перед КАЖДЫМ вызовом инструмента написать "
-        "пользователю краткий комментарий о том, что ты собираешься сделать. "
-        "Например: 'Сейчас посмотрю структуру таблицы...', 'Выполню запрос для группировки по дням...'. "
-        "Без этого пользователь подумает, что бот завис.\n"
-        "КАТЕГОРИЧЕСКОЕ ПРАВИЛО: Тебе разрешено использовать ТОЛЬКО те таблицы и поля, "
-        "которые перечислены в блоке 'Доступные таблицы и поля'. НЕ ПЫТАЙСЯ угадать другие. "
-        "Если таблицы нет в списке — значит, у пользователя нет к ней доступа. "
-        "Не делай SELECT * для проверки, если тебе не разрешены все поля. "
-        "Если ты попытаешься использовать запрещённую таблицу, запрос будет заблокирован.\n"
-        "КАТЕГОРИЧЕСКОЕ ПРАВИЛО ПО СХЕМАМ: Всегда указывай имя схемы (базы данных) перед "
-        "именем таблицы в SQL-запросах. Например, 'db_itzamna.c2t_queue_analysis', "
-        "а НЕ просто 'c2t_queue_analysis'. Это обязательно для безопасности. "
-        "Если ты не укажешь схему, запрос может быть заблокирован.\n"
+        + settings.prompt("base_prompt_body")
     )
 
 
@@ -339,14 +266,16 @@ class RepdixEngine:
         self._turn_meta_index: OrderedDict[int, dict] = OrderedDict()
 
     # ---------- Динамическая схема: настройки ----------
-    # Сколько последних сообщений истории учитывать при поиске таблиц
+    # Сколько последних сообщений истории учитывать при поиске таблиц.
+    # Fallback; источник истины — settings.py ENGINE["schema_history_messages"].
     _SCHEMA_HISTORY_MESSAGES = 4
 
     # ---------- Оценка контекста ----------
     # Единая оценка «символы -> токены»: используется и гейтом порогов
     # 60/80% в process_message, и командой /tokens (раньше считали
     # по-разному: //3 и //4 — пользователь видел в /tokens одно число,
-    # а сжатие срабатывало по другому).
+    # а сжатие срабатывало по другому). Fallback-значения; источник
+    # истины — settings.py ENGINE["chars_per_token"] / ENGINE["image_tokens_estimate"].
     _CHARS_PER_TOKEN = 3
     # Грубая оценка токенов на одно изображение: vision-модели тратят
     # на картинку порядка 1-2К токенов, берём нижнюю границу.
@@ -357,7 +286,8 @@ class RepdixEngine:
         """Оценка числа токенов по количеству символов.
 
         Единый источник правды для гейта переполнения контекста (пороги
-        60/80%) и команды /tokens.
+        60/80%) и команды /tokens. Коэффициент — settings.py
+        ENGINE["chars_per_token"] (fallback: _CHARS_PER_TOKEN).
 
         Args:
             chars: Количество символов (системный промпт + история + вопрос).
@@ -365,9 +295,13 @@ class RepdixEngine:
         Returns:
             Оценка числа токенов, неотрицательная.
         """
-        return max(0, chars // cls._CHARS_PER_TOKEN)
+        chars_per_token = get_settings().get_int(
+            "engine", "chars_per_token", cls._CHARS_PER_TOKEN,
+        )
+        return max(0, chars // chars_per_token)
 
-    # Смысловые подсказки: корень из запроса -> фрагменты имён таблиц
+    # Смысловые подсказки: корень из запроса -> фрагменты имён таблиц.
+    # Fallback; источник истины — settings.py ENGINE["table_keyword_hints"].
     _TABLE_KEYWORD_HINTS: dict[str, tuple[str, ...]] = {
         "центр": ("center", "centers"),
         "выручк": ("revenue", "appointment", "sales"),
@@ -787,28 +721,37 @@ class RepdixEngine:
         return "\n".join(lines)
 
     # ---------- Схема БД (RAG) ----------
-    async def _get_db_schema(self, state: SessionState, user_query: str = "") -> str:
-        """Формирует схему БД ТОЛЬКО из разрешённых схем, таблиц и полей.
+    async def _collect_table_catalog(
+        self, state: SessionState,
+    ) -> dict | None:
+        """Собирает RBAC-фильтрованный каталог таблиц текущей БД.
 
-        Multi-schema: таблицы выводятся как fully-qualified (schema.table).
-        Схемы фильтруются через rbac.get_allowed_schemas(), таблицы — через
-        rbac.get_allowed_tables(). Для admin разрешены все схемы из
-        db_manager.get_schemas().
+        Единый источник для промпта (_get_db_schema) и детерминированной
+        ветки поиска имени таблицы: обе должны опираться на ОДИН И ТОТ ЖЕ
+        набор таблиц, иначе модель и алгоритм расходятся в ответе о
+        доступности (например, таблица другой схемы есть в промпте, но
+        алгоритм её не находит).
 
-        Технические (technical_*) таблицы и таблицы технических схем
-        скрываются от ВСЕХ ролей, включая admin: RBAC всё равно блокирует
-        их в SQL, а показ в промпте лишь заставлял модель тратить шаги
-        Agent Loop на заведомо отклоняемые запросы.
-
-        Динамическая фильтрация: поля выводятся только для таблиц, релевантных
-        запросу (user_query), последним 4 сообщениям истории и последним SQL.
-        Если ничего не найдено — отдаём только список имён таблиц, чтобы
-        не жечь контекст.
+        Returns:
+            None — БД не выбрана или не удалось получить схемы/таблицы
+            (инфраструктурный сбой; вызывающий решает сам). Иначе словарь
+            ключами:
+            - "target": список (schema, table, rules) — таблицы, доступные
+              пользователю; rules — правило полей из rbac._collect_rules()
+              (None — разрешены все поля);
+            - "allowed_schemas": множество схем, доступных пользователю;
+            - "wildcard": True при "*"-правиле (например, admin);
+            - "all_tables": полный список fully-qualified имён таблиц БД
+              (без технических) — для проверки «существует, но нет доступа»;
+            - "default_schema": схема по умолчанию текущей БД.
         """
         if state.current_db is None or self.db_manager is None:
-            return ""
+            return None
 
-        user_roles = self.user_manager.get_user_roles(state.user_id) if self.user_manager else []
+        user_roles = (
+            self.user_manager.get_user_roles(state.user_id)
+            if self.user_manager else []
+        )
         logger.debug("RBAC: user_roles для %s: %s", state.user_id, user_roles)
 
         default_schema = self._get_default_schema(state)
@@ -819,7 +762,7 @@ class RepdixEngine:
             schemas = await self.db_manager.get_schemas(state.current_db)
         except Exception as e:
             logger.error("Ошибка получения схем из БД: %s", e)
-            return ""
+            return None
 
         # 2) Реальный список таблиц (fully-qualified: schema.table).
         # Получаем ДО get_allowed_tables(): all_tables нужен для разворачивания
@@ -828,7 +771,7 @@ class RepdixEngine:
             all_tables = await self.db_manager.get_table_list(state.current_db)
         except Exception as e:
             logger.error("Ошибка получения таблиц из БД: %s", e)
-            return ""
+            return None
 
         if is_admin:
             allowed_schemas: set[str] = set(schemas)
@@ -845,8 +788,6 @@ class RepdixEngine:
             rules = self.rbac._collect_rules(user_roles)
 
         wildcard_tables = "*" in allowed_tables_marker
-        if not allowed_schemas and not wildcard_tables:
-            return "У вас нет доступа ни к одной таблице."
 
         # 3) Фильтрация по схемам и RBAC-правилам
         target: list[tuple[str, str, dict | None]] = []
@@ -864,49 +805,120 @@ class RepdixEngine:
                 table_rules = self.rbac._match_table_rule(tbl, sch, rules)
                 target.append((sch, tbl, table_rules))
 
+        return {
+            "target": target,
+            "allowed_schemas": allowed_schemas,
+            "wildcard": wildcard_tables,
+            "all_tables": all_tables,
+            "default_schema": default_schema,
+        }
+
+    async def _get_db_schema(self, state: SessionState, user_query: str = "") -> str:
+        """Формирует блок «Доступные таблицы и поля» для промпта.
+
+        Multi-schema: таблицы выводятся как fully-qualified (schema.table).
+        Схемы и таблицы фильтруются через RBAC (rbac.get_allowed_schemas /
+        get_allowed_tables). Технические (technical_*) таблицы и таблицы
+        технических схем скрыты от ВСЕХ ролей, включая admin: RBAC всё
+        равно блокирует их в SQL, а показ в промпте лишь заставлял модель
+        тратить шаги Agent Loop на заведомо отклоняемые запросы.
+
+        Структура блока (правка бага «бот терял таблицы других схем»):
+        - КАТАЛОГ: полный список имён доступных таблиц, сгруппированный по
+          схемам — ВСЕГДА в промпте. Раньше при совпадении хоть одной
+          таблицы выводились только совпавшие, и после смены темы (выручка
+          → ASR) таблицы других схем исчезали из поля зрения модели.
+        - ПОЛЯ: только для таблиц, релевантных запросу (текущий вопрос,
+          последние 4 сообщения истории, последний SQL) — экономия контекста.
+        """
+        catalog = await self._collect_table_catalog(state)
+        if catalog is None:
+            return ""
+
+        target: list[tuple[str, str, dict | None]] = catalog["target"]
+        allowed_schemas: set[str] = catalog["allowed_schemas"]
+        wildcard_tables: bool = catalog["wildcard"]
+        all_tables: list[str] = catalog["all_tables"]
+        default_schema: str = catalog["default_schema"]
+
+        if not allowed_schemas and not wildcard_tables:
+            return "У вас нет доступа ни к одной таблице."
+
         if not target:
             return "В RBAC разрешены таблицы, но в БД их нет."
 
-        # 4) Динамическая фильтрация: обычно нужны 1–2 таблицы из десятков.
-        # Без неё схема с полями всех таблиц съедала большую часть контекста.
-        target, matched = self._filter_target_tables(target, state, user_query)
-
-        # 5) Текст для промпта
-        schemas_str = ", ".join(sorted(allowed_schemas)) or "—"
+        # 1) Каталог: полный список имён по схемам (всегда в промпте).
+        by_schema: dict[str, list[str]] = {}
+        for sch, tbl, _rules in target:
+            by_schema.setdefault(sch or default_schema or "—", []).append(tbl)
         lines = [
-            f"Доступные схемы: {schemas_str}. "
-            f"Схема по умолчанию: {default_schema or '—'}."
+            "Доступные таблицы и поля (имена — полный список по всем "
+            "схемам; поля описаны только для части таблиц):"
         ]
+        for sch in sorted(by_schema):
+            lines.append(f"- {sch}: " + ", ".join(sorted(by_schema[sch])))
 
+        # 2) Поля — только для таблиц, релевантных текущему запросу.
+        relevant, matched = self._filter_target_tables(target, state, user_query)
         if matched:
-            for sch, tbl, table_rules in target:
+            lines.append("")
+            lines.append("Поля таблиц, релевантных текущей теме:")
+            for sch, tbl, table_rules in relevant:
                 lines.extend(
                     await self._describe_table(state, sch, tbl, table_rules, all_tables)
                 )
 
             relations_text = self._get_relations_text(
-                allowed_tables=[f"{s}.{t}" for s, t, _ in target]
+                allowed_tables=[f"{s}.{t}" for s, t, _ in relevant]
             )
             if relations_text:
                 lines.append("")
                 lines.append(relations_text)
         else:
-            # Ничего не угадали — только имена таблиц (без полей).
-            # Модель сама вызовет execute_sql / get_relations, если нужны детали.
-            lines.append("")
             lines.append(
-                "Таблицы в доступе (поля не показаны — уточните запрос "
-                "или используйте execute_sql / get_relations):"
+                "(Поля не описаны: уточни тему вопроса или смотри колонки "
+                "через execute_sql / get_relations.)"
             )
-            for sch, tbl, _rules in target:
-                full_name = f"{sch}.{tbl}" if sch else tbl
-                lines.append(f"  - {full_name}")
 
         return "\n".join(lines)
 
+    @staticmethod
+    def _suggest_similar_tables(
+        needle: str,
+        target: list[tuple[str, str, dict | None]],
+        limit: int = 5,
+    ) -> str:
+        """Подбирает близкие имена из доступного каталога таблиц.
+
+        Совпадения: подстрока в любую сторону или общий сегмент имени
+        длиной ≥ 4 символов (например, "asr_training" предложит
+        "db_itzamna.c2t_asr_training_src"). Используется в детерминированной
+        ветке ответа «таблица не найдена», чтобы предложить варианты.
+
+        Returns:
+            Строка «Похожие доступные таблицы: ...» или пустая, если
+            совпадений нет.
+        """
+        needle_l = (needle or "").lower()
+        if not needle_l:
+            return ""
+        segments = {s for s in needle_l.split("_") if len(s) >= 4}
+        suggestions: list[str] = []
+        for sch, tbl, _rules in target:
+            t = tbl.lower()
+            if needle_l in t or t in needle_l:
+                suggestions.append(f"{sch}.{tbl}" if sch else tbl)
+            elif any(seg in t for seg in segments):
+                suggestions.append(f"{sch}.{tbl}" if sch else tbl)
+        if not suggestions:
+            return ""
+        return "Похожие доступные таблицы: " + ", ".join(suggestions[:limit]) + "."
+
     def _recent_history_text(self, state: SessionState) -> str:
         """Текст последних сообщений истории (для поиска упоминаний таблиц)."""
-        limit = self._SCHEMA_HISTORY_MESSAGES
+        limit = get_settings().get_int(
+            "engine", "schema_history_messages", self._SCHEMA_HISTORY_MESSAGES,
+        )
         parts = [str(m.get("content", "")) for m in state.history[-limit:]]
         return " ".join(parts).lower()
 
@@ -932,8 +944,12 @@ class RepdixEngine:
                 return True
 
         # Пользователь написал только часть имени таблицы.
+        # Служебные токены — settings.py ENGINE["table_token_stopwords"].
+        stopwords = set(get_settings().get_list(
+            "engine", "table_token_stopwords", list(_TABLE_TOKEN_STOPWORDS),
+        ))
         for token in tokens:
-            if token in _TABLE_TOKEN_STOPWORDS:
+            if token in stopwords:
                 continue
             if len(token) >= 4 and token in t:
                 return True
@@ -947,6 +963,10 @@ class RepdixEngine:
     ) -> tuple[list[tuple[str, str, dict | None]], bool]:
         """Оставляет в схеме только таблицы, релевантные вопросу.
 
+        Учитывает последние SQL только ОДИН (последний): раньше брались
+        три, и таблицы прошлых тем продолжали матчиться на каждом ходу,
+        закрепляя «залипание» схемы на предыдущем обсуждении.
+
         Returns:
             (таблицы, matched). matched=True — найдены конкретные таблицы,
             для них нужно вывести поля. matched=False — ничего не угадали,
@@ -957,7 +977,7 @@ class RepdixEngine:
 
         query = (user_query or "").lower()
         history_text = self._recent_history_text(state)
-        last_sql_text = " ".join(state.last_sqls[-3:]).lower()
+        last_sql_text = " ".join(state.last_sqls[-1:]).lower()
         haystack = " ".join((query, history_text, last_sql_text)).strip()
 
         matched: list[tuple[str, str, dict | None]] = []
@@ -981,9 +1001,13 @@ class RepdixEngine:
                 _add(item)
 
         # 2) Смысловые подсказки: "центр" -> centers, "выручка" -> revenue
+        # (словарь — settings.py ENGINE["table_keyword_hints"]).
         if not matched:
             needles: set[str] = set()
-            for stem, hints in self._TABLE_KEYWORD_HINTS.items():
+            keyword_hints = get_settings().get_dict(
+                "engine", "table_keyword_hints", self._TABLE_KEYWORD_HINTS,
+            )
+            for stem, hints in keyword_hints.items():
                 if stem in haystack:
                     needles.update(hints)
             if needles:
@@ -1075,9 +1099,10 @@ class RepdixEngine:
             messages: Сообщения, которые нужно сжать (user/assistant).
 
         Returns:
-            Текст резюме (не длиннее 1000 символов) или None при ошибке/пустом
-            ответе. При None история остаётся нетронутой (лучше переполнение,
-            чем потеря контекста).
+            Текст резюме (не длиннее settings.py ENGINE["compact_summary_limit"],
+            fallback 1000 символов) или None при ошибке/пустом ответе. При
+            None история остаётся нетронутой (лучше переполнение, чем
+            потеря контекста).
         """
         if self.llm_client is None or not messages:
             return None
@@ -1089,19 +1114,13 @@ class RepdixEngine:
 
         prev_summary = (state.summary or "").strip()
         if prev_summary:
-            instruction = (
-                "Прежнее резюме диалога:\n" + prev_summary +
-                "\n\nОбнови это резюме с учётом новых сообщений диалога "
-                "(не более 4 предложений). Сохрани все цифры, имена таблиц, "
-                "условия фильтрации и договорённости. "
-                "Без вступлений и воды."
+            # Инструкция обновления прежнего резюме (промпт — settings.py,
+            # плейсхолдер {prev_summary} подставляется через .replace()).
+            instruction = get_settings().prompt("compact_update").replace(
+                "{prev_summary}", prev_summary,
             )
         else:
-            instruction = (
-                "Сожми этот диалог в краткое резюме (не более 4 предложений). "
-                "Сохрани все цифры, имена таблиц и условия фильтрации. "
-                "Без вступлений и воды."
-            )
+            instruction = get_settings().prompt("compact_new")
 
         try:
             response = await self.llm_client.chat(
@@ -1124,7 +1143,10 @@ class RepdixEngine:
         if not summary:
             return None
         # Резюме само не должно съедать контекст
-        return summary[:1000]
+        summary_limit = get_settings().get_int(
+            "engine", "compact_summary_limit", 1000,
+        )
+        return summary[:summary_limit]
 
     # ---------- Главный обработчик ----------
     async def process_message(self, msg: ChatMessage) -> ChatResponse:
@@ -1809,34 +1831,81 @@ class RepdixEngine:
             # ---------- Детерминированный запрос имени таблицы ----------
             # При наличии изображения текст — это подпись к фото, а не имя
             # таблицы: детерминированная ветка не должна «съедать» картинку.
+            # Принимается и fully-qualified имя "schema.table": таблица могла
+            # лежать в другой схеме, и поиск без схемы её не находил.
             if (
                 not msg.image_base64
                 and state.current_db is not None
-                and re.fullmatch(r"[a-zA-Z0-9_]+", text)
+                and re.fullmatch(r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)?", text)
             ):
                 state.last_model_used = "algorithm (deterministic)"
                 recent_history_text = " ".join(
                     str(m.get("content", "")) for m in state.history[-2:]
                 ).lower()
 
-                has_structure_context = any(marker in recent_history_text for marker in STRUCTURE_MARKERS)
-                has_time_context = any(marker in recent_history_text for marker in TIME_MARKERS)
+                structure_markers = get_settings().get_list(
+                    "engine", "structure_markers", STRUCTURE_MARKERS,
+                )
+                time_markers_ctx = get_settings().get_list(
+                    "engine", "time_markers", TIME_MARKERS,
+                )
+                has_structure_context = any(marker in recent_history_text for marker in structure_markers)
+                has_time_context = any(marker in recent_history_text for marker in time_markers_ctx)
 
-                if has_time_context and not has_structure_context:
-                    last_date = await self._try_get_last_date(state, text)
-                    if last_date:
-                        audit_logger.info(json.dumps({
-                            "timestamp": datetime.now().isoformat(),
-                            "type": "deterministic_last_date",
-                            "table": text,
-                            "result": str(last_date),
-                        }, ensure_ascii=False))
-                        audit_answer = f"Последняя запись в таблице {text}: {last_date}"
+                schema_part, table_part = self._split_qualified(text, "")
+                catalog = await self._collect_table_catalog(state)
+                if catalog is None:
+                    # Сбой получения схем/таблиц: честно сообщаем, а не
+                    # ищем вслепую в схеме по умолчанию (минует RBAC).
+                    audit_answer = (
+                        "Не удалось проверить таблицы: ошибка доступа к БД. "
+                        "Попробуйте позже."
+                    )
+                    self._log_audit(state, msg, audit_question, audit_answer)
+                    return ChatResponse(text=audit_answer)
+
+                default_schema = catalog["default_schema"]
+                # Точный поиск по ВСЕМ доступным пользователю схемам
+                # (раньше искался только в схеме по умолчанию — таблицы
+                # других схем «не найдены»).
+                found: tuple[str, str] | None = None
+                for sch, tbl, _rules in catalog["target"]:
+                    if tbl.lower() != table_part.lower():
+                        continue
+                    if schema_part and sch != schema_part:
+                        continue
+                    if not schema_part and sch == default_schema:
+                        # Короткое имя: приоритет — схема по умолчанию.
+                        found = (sch, tbl)
+                        break
+                    if found is None:
+                        found = (sch, tbl)
+
+                if found is not None:
+                    # RBAC-гейт пройден: таблица доступна пользователю.
+                    if has_time_context and not has_structure_context:
+                        last_date = await self._try_get_last_date(
+                            state, f"{found[0]}.{found[1]}",
+                        )
+                        if last_date:
+                            audit_logger.info(json.dumps({
+                                "timestamp": datetime.now().isoformat(),
+                                "type": "deterministic_last_date",
+                                "table": text,
+                                "result": str(last_date),
+                            }, ensure_ascii=False))
+                            audit_answer = f"Последняя запись в таблице {text}: {last_date}"
+                            self._log_audit(state, msg, audit_question, audit_answer)
+                            return ChatResponse(text=audit_answer)
+
+                    try:
+                        rows = await self.db_manager.get_table_schema(
+                            state.current_db, found[1], found[0] or None,
+                        )
+                    except Exception as e:
+                        audit_answer = f"Ошибка выполнения запроса: {str(e)}"
                         self._log_audit(state, msg, audit_question, audit_answer)
                         return ChatResponse(text=audit_answer)
-
-                try:
-                    rows = await self.db_manager.get_table_schema(state.current_db, text)
                     if not rows:
                         audit_answer = f"Таблица '{text}' не найдена в текущей БД."
                         self._log_audit(state, msg, audit_question, audit_answer)
@@ -1850,10 +1919,33 @@ class RepdixEngine:
                     audit_answer = await self._format_sql_result(rows)
                     self._log_audit(state, msg, audit_question, audit_answer)
                     return ChatResponse(text=audit_answer)
-                except Exception as e:
-                    audit_answer = f"Ошибка выполнения запроса: {str(e)}"
-                    self._log_audit(state, msg, audit_question, audit_answer)
-                    return ChatResponse(text=audit_answer)
+
+                # Среди доступных таблиц нет: существует ли она в БД вообще?
+                exists = any(
+                    (not schema_part or sch == schema_part)
+                    and tbl == table_part.lower()
+                    for sch, tbl in (
+                        self._split_qualified(fn, default_schema)
+                        for fn in catalog["all_tables"]
+                    )
+                )
+                if exists:
+                    # Консистентно с RBAC-отказом execute_sql: таблица есть,
+                    # но доступа к ней нет (раньше — «не найдена» + утечка
+                    # структуры чужих таблиц через get_table_schema).
+                    audit_answer = (
+                        f"⛔ Таблица '{text}' существует, но у вас нет к ней доступа."
+                    )
+                else:
+                    similar = self._suggest_similar_tables(
+                        table_part, catalog["target"],
+                    )
+                    audit_answer = (
+                        f"Таблица '{text}' не найдена среди доступных."
+                        + similar
+                    )
+                self._log_audit(state, msg, audit_question, audit_answer)
+                return ChatResponse(text=audit_answer)
 
             # ---------- Обработка через LLM ----------
             if self.llm_client is None:
@@ -1878,6 +1970,21 @@ class RepdixEngine:
                         )
                     except Exception:
                         prompt_schemas = []
+                    # RBAC-фильтр: базовый промпт не должен перечислять схемы,
+                    # к которым у пользователя нет доступа (иначе модель
+                    # пробует «чужую» схему, получает отказ RBAC и пользователь
+                    # видит отказ там, где на самом деле всё доступно).
+                    prompt_roles = (
+                        self.user_manager.get_user_roles(state.user_id)
+                        if self.user_manager else []
+                    )
+                    if "admin" not in prompt_roles:
+                        prompt_schemas = sorted(
+                            self.rbac.get_allowed_schemas(
+                                prompt_roles, prompt_schemas,
+                                prompt_default_schema,
+                            )
+                        )
                 else:
                     prompt_schemas = []
                 base_prompt = _build_base_prompt(
@@ -1885,26 +1992,27 @@ class RepdixEngine:
                 )
                 schema = await self._get_db_schema(state, msg.text)
 
+                settings = get_settings()
+
                 last_sqls_block = ""
-                if state.last_sqls:
-                    recent_sqls = state.last_sqls[-3:]
+                recent_count = settings.get_int("engine", "last_sqls_recent", 3)
+                if state.last_sqls and recent_count > 0:
+                    recent_sqls = state.last_sqls[-recent_count:]
                     last_sqls_block = (
-                        "\n\nПоследние выполненные SQL (для контекста):\n"
+                        "\n\n" + settings.prompt("last_sqls_header") + "\n"
                         + "\n".join(f"- {s}" for s in recent_sqls)
-                        + "\nЕсли пользователь просит 'то же самое, но за другой "
-                          "период' — переиспользуй эти запросы, изменив условия "
-                          "фильтрации."
+                        + "\n" + settings.prompt("last_sqls_footer")
                     )
 
-                # Курируемые FAQ-примеры (MySQL faq_examples): 1–3 самых
-                # похожих примера «вопрос → проверенный SQL».
+                # Курируемые FAQ-примеры (MySQL faq_examples): не более
+                # engine.faq_inject_limit самых похожих примеров
+                # «вопрос → проверенный SQL».
                 faq_block = await self._faq_examples_block(msg.text or "")
 
                 _now = datetime.now().strftime("%Y-%m-%d %H:%M:%S %A")
                 system_content = (
                     base_prompt
-                    + f"\n\nСегодня: {_now} (локальное время сервера). "
-                    + "Используй эту дату для 'сегодня', 'вчера', 'на этой неделе' и т.п."
+                    + "\n\n" + settings.prompt("today_hint").replace("{date}", _now)
                     + last_sqls_block
                     + faq_block
                     + (("\n\n" + schema) if schema else "")
@@ -1912,26 +2020,32 @@ class RepdixEngine:
 
                 if state.summary:
                     system_content += (
-                        "\n\nРезюме предыдущего диалога: " + state.summary
+                        "\n\n" + settings.prompt("summary_prefix")
+                        + " " + state.summary
                     )
 
                 if state.long_term_facts:
                     system_content += (
-                        "\n\nДолгосрочная память пользователя "
-                        "(учитывай при ответах):\n"
+                        "\n\n" + settings.prompt("long_term_facts_header") + "\n"
                         + "\n".join(f"- {fact}" for fact in state.long_term_facts)
                     )
 
                 text_lower = msg.text.lower() if msg.text else ""
-                if any(marker in text_lower for marker in TIME_MARKERS):
+                time_markers = settings.get_list("engine", "time_markers", TIME_MARKERS)
+                if any(marker in text_lower for marker in time_markers):
                     last_table = self._extract_last_table_from_history(state)
                     if last_table:
                         system_content += (
-                            f"\n\nПодсказка: Вероятно, речь о таблице '{last_table}'. "
-                            "Если имя таблицы не указано явно, используй её для запросов о датах."
+                            "\n\n" + settings.prompt("time_topic_hint").replace(
+                                "{table}", last_table,
+                            )
                         )
 
                 context_limit = self.llm_client.get_context_length(model_to_use)
+
+                image_tokens = settings.get_int(
+                    "engine", "image_tokens_estimate", self._IMAGE_TOKENS_ESTIMATE,
+                )
 
                 def _estimate_prompt_tokens() -> int:
                     """Оценка токенов промпта: система + отправляемая история + вопрос.
@@ -1939,8 +2053,8 @@ class RepdixEngine:
                     История считается только в том объёме, который реально
                     уйдёт в промпт: хвост max_history без system-сообщений
                     (они не отправляются, state.summary уже в системном
-                    промпте). Изображение добавляет фиксированную оценка
-                    _IMAGE_TOKENS_ESTIMATE.
+                    промпте). Изображение добавляет фиксированную оценку
+                    (settings engine.image_tokens_estimate).
                     """
                     prompt_history = [
                         m for m in state.history[-self.max_history:]
@@ -1953,12 +2067,18 @@ class RepdixEngine:
                     )
                     tokens = self._estimate_tokens(chars)
                     if msg.image_base64:
-                        tokens += self._IMAGE_TOKENS_ESTIMATE
+                        tokens += image_tokens
                     return tokens
 
                 estimated_tokens = _estimate_prompt_tokens()
 
-                if estimated_tokens > context_limit * 0.6 and len(state.history) >= 4:
+                # Пороги гейта сжатия/обрезки — settings.py ENGINE.
+                auto_compact_ratio = settings.get_float(
+                    "engine", "auto_compact_ratio", 0.6,
+                )
+                overflow_ratio = settings.get_float("engine", "overflow_ratio", 0.8)
+
+                if estimated_tokens > context_limit * auto_compact_ratio and len(state.history) >= 4:
                     compacted = await self._compact_history(
                         state, model_to_use, state.history[:4],
                     )
@@ -1973,16 +2093,18 @@ class RepdixEngine:
                         state.history = state.history[4:]
                         if prev_summary:
                             system_content = system_content.replace(
-                                "\n\nРезюме предыдущего диалога: " + prev_summary,
+                                "\n\n" + settings.prompt("summary_prefix")
+                                + " " + prev_summary,
                                 "",
                                 1,
                             )
                         system_content += (
-                            "\n\nРезюме предыдущего диалога: " + compacted
+                            "\n\n" + settings.prompt("summary_prefix")
+                            + " " + compacted
                         )
                         estimated_tokens = _estimate_prompt_tokens()
 
-                if estimated_tokens > context_limit * 0.8:
+                if estimated_tokens > context_limit * overflow_ratio:
                     if len(state.history) > 2:
                         logger.warning(
                             "Context overflow detected. Trimming history from %d to 2 messages.",
@@ -1990,7 +2112,7 @@ class RepdixEngine:
                         )
                         state.history = state.history[-2:]
                         estimated_tokens = _estimate_prompt_tokens()
-                        if estimated_tokens > context_limit * 0.8:
+                        if estimated_tokens > context_limit * overflow_ratio:
                             audit_answer = "Контекст переполнен даже после обрезки. Используйте /compact или /clear."
                             self._log_audit(state, msg, audit_question, audit_answer)
                             return ChatResponse(text=audit_answer)
@@ -2002,11 +2124,7 @@ class RepdixEngine:
                 state.last_prompt_tokens = estimated_tokens
 
                 if msg.image_base64:
-                    system_content += (
-                        "\n\nПользователь прислал изображение. Проанализируй его "
-                        "и ответь по существу; при необходимости используй "
-                        "инструменты для сверки данных."
-                    )
+                    system_content += "\n\n" + settings.prompt("image_hint")
 
                 messages: list[dict] = [{"role": "system", "content": system_content}]
                 # System-сообщения в истории (устаревшие дампы Redis) не
@@ -2044,7 +2162,7 @@ class RepdixEngine:
 
                     response = await self.llm_client.chat(
                         messages,
-                        tools=TOOLS_DEFINITION,
+                        tools=_tools_definition(),
                         model_name=model_to_use,
                         tool_choice="auto",
                     )
@@ -2944,24 +3062,31 @@ class RepdixEngine:
         Вызывается из _log_audit(): к моменту нажатия пользователем
         👍/👎 очередь телеметрии могла ещё не слиться в MySQL, поэтому
         rate_turn() сначала смотрит в этот индекс и лишь затем читает
-        таблицу turns. Индекс ограничен (_TURN_META_LIMIT), старейшие
-        записи вытесняются.
+        таблицу turns. Индекс ограничен (settings engine.turn_meta_limit,
+        fallback _TURN_META_LIMIT), старейшие записи вытесняются.
 
         Args:
             turn_uid: uid хода (0 — индекс не пополняется).
             user_id: автор вопроса (владелец хода для проверки оценок).
             model: модель хода (дубль в строку оценки).
-            question: текст вопроса (превью обрезается до 500 символов).
+            question: текст вопроса (превью обрезается до settings
+                engine.question_preview_limit, fallback 500 символов).
         """
         if not turn_uid:
             return
+        preview_limit = get_settings().get_int(
+            "engine", "question_preview_limit", _QUESTION_PREVIEW_LIMIT,
+        )
         self._turn_meta_index[turn_uid] = {
             "user_id": str(user_id),
             "model": model,
-            "question_preview": str(question or "")[:500],
+            "question_preview": str(question or "")[:preview_limit],
         }
         self._turn_meta_index.move_to_end(turn_uid)
-        while len(self._turn_meta_index) > _TURN_META_LIMIT:
+        meta_limit = get_settings().get_int(
+            "engine", "turn_meta_limit", _TURN_META_LIMIT,
+        )
+        while len(self._turn_meta_index) > meta_limit:
             self._turn_meta_index.popitem(last=False)
 
     @staticmethod
@@ -3309,7 +3434,10 @@ class RepdixEngine:
             Список записей (пустой — БД недоступна или FAQ пуст).
         """
         now = time.monotonic()
-        if now - self._faq_cache_at < _FAQ_CACHE_TTL:
+        cache_ttl = get_settings().get_float(
+            "engine", "faq_cache_ttl_sec", _FAQ_CACHE_TTL,
+        )
+        if now - self._faq_cache_at < cache_ttl:
             return self._faq_cache_entries
         entries = await load_faq_entries(self.telemetry.pool)
         self._faq_cache_at = now
@@ -3319,10 +3447,11 @@ class RepdixEngine:
     async def _faq_examples_block(self, question: str) -> str:
         """Собирает блок промпта с самыми похожими FAQ-примерами.
 
-        Отбирает не более ``_FAQ_INJECT_LIMIT`` примеров по похожести с
-        вопросом (app/core/faq_store.py::find_similar_faq). Нет примеров
-        или нет похожих — пустая строка (блок в промпт не попадает).
-        Ошибки БД обработаны внутри load_faq_entries (пустой список).
+        Отбирает не более ``engine.faq_inject_limit`` примеров (fallback
+        ``_FAQ_INJECT_LIMIT``) по похожести с вопросом
+        (app/core/faq_store.py::find_similar_faq). Нет примеров или нет
+        похожих — пустая строка (блок в промпт не попадает). Ошибки БД
+        обработаны внутри load_faq_entries (пустой список).
 
         Args:
             question: вопрос пользователя (сырой текст).
@@ -3333,22 +3462,19 @@ class RepdixEngine:
         entries = await self._get_faq_entries()
         if not entries:
             return ""
-        similar = find_similar_faq(question, entries, limit=_FAQ_INJECT_LIMIT)
+        inject_limit = get_settings().get_int(
+            "engine", "faq_inject_limit", _FAQ_INJECT_LIMIT,
+        )
+        similar = find_similar_faq(question, entries, limit=inject_limit)
         if not similar:
             return ""
-        lines = [
-            "\n\nПроверенные запросы (выборка администратора — используй "
-            "как ориентир для похожих вопросов):"
-        ]
+        lines = ["\n\n" + get_settings().prompt("faq_header")]
         for entry in similar:
             lines.append(
                 f"- Вопрос: {str(entry.get('question') or '')}\n"
                 f"  SQL: {str(entry.get('sql') or '')}"
             )
-        lines.append(
-            "Если вопрос отличается по смыслу — не копируй SQL дословно, "
-            "адаптируй условия фильтрации."
-        )
+        lines.append(get_settings().prompt("faq_footer"))
         return "\n".join(lines)
 
     def _log_audit(self, state: SessionState, msg: ChatMessage,
