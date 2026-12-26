@@ -27,9 +27,9 @@
 ## 🚀 Как попробовать за 5 минут
 
 1. Клонируйте репозиторий: `git clone https://github.com/dneupokoev/repdix.git`
-2. Настройте `.env` и `config/*.yaml` (примеры в репо). Файлы сборки лежат в `for_docker/`; прод-специфичные `for_docker/.env`, `for_docker/config/` и `for_docker/dockerfiles/` в git **не входят** — скопируйте их в `for_docker/` вручную (шаблон окружения — `for_docker/.env.example`)
-3. Подготовьте папку развёртывания: `./docker_update.sh` (развернёт бандл `for_docker/` в `docker/`, сгенерирует `docker/app/`, `docker/requirements.txt`, обновит `docker/README.md`; существующий `docker/config/users.yaml`, изменённый ботом в рантайме, сохраняется и шаблоном бандла не перезаписывается; заодно справочно проверит состояние миграций БД телеметрии)
-4. Запустите: `./docker/docker_build.sh` (или `docker compose -f docker/compose.yaml up -d --build`)
+2. Настройте `.env` и `config/*.yaml` (примеры в репо). Проверить ключи и отсутствие утечек: `./env_sync.sh`; перегенерировать обезличенный шаблон и синхронизировать его с `for_docker/` (а при отсутствии создать `for_docker/.env`): `./env_sync.sh --write`. Файлы сборки лежат в `for_docker/`; прод-специфичные `for_docker/.env`, `for_docker/config/` и `for_docker/dockerfiles/` в git **не входят** — существующий `for_docker/.env` скрипт не перезаписывает
+3. Развёртывание: скопируйте бандл `for_docker/` в папку развёртывания; рядом с `compose.yaml` должны лежать `app/`, `README.md` и `requirements.txt` (список зависимостей из Pipfile — `pipenv lock -r`): из них собирается образ (`app.dockerfile`). Прод-окружение — `for_docker/.env` и `for_docker/config/`
+4. Запустите: `./docker_build.sh` из папки бандла (или `docker compose -f /путь/к/бандлу/compose.yaml up -d --build`)
 5. Отправьте боту вопрос: *"Покажи топ-5 клиентов по выручке за март"*
 
 👉 Архитектура и описание модулей — в §3 этого README; пофайльные описания живут в docstring'ах кода
@@ -157,17 +157,15 @@ repdix/
 │   ├── restrictions.yaml.example # шаблон config/restrictions.yaml (отслеживается git)
 │   └── help.md                 # справка /help
 ├── migrations/                 # версионированные SQL-миграции схемы телеметрии (VNNN__*.sql)
-├── for_docker/                 # бандл сборки: compose.yaml (redis + app), docker_build.sh, dockerfiles/, .env.example; docker_update.sh разворачивает его в docker/ (не в git)
-├── data/                       # локальные рантайм-данные (в контейнер не монтируются; docker использует docker/data, НЕ КОММИТИТЬ)
+├── for_docker/                 # сборочный бандл деплоя: compose.yaml (redis + app), docker_build.sh, .dockerignore, .env.example; прод-.env, config/, dockerfiles/ не в git
+├── data/                       # локальные рантайм-данные (контейнер монтирует data/ из бандла for_docker/, НЕ КОММИТИТЬ)
 ├── tests/                      # pytest (файлы test_*.py; см. раздел 10)
 ├── logs/                       # audit.log, security.log, manual_sql.log (ротация, НЕ КОММИТИТЬ)
 ├── prj_start.sh                # локальный запуск (python -m app.main из корня)
-├── env_sync.sh                 # проверка ключей .env и утечек секретов
-├── docker_update.sh            # разворачивает for_docker/ + app/ + README в docker/
+├── env_sync.sh                 # сверка ключей .env/шаблонов/for_docker, утечки секретов, --write
 ├── ensure_file_headers.sh      # заголовок # <путь> в .py-файлах
 ├── db_migrate.py               # раннер миграций схемы телеметрии
 ├── backfill_question_norm.py   # ручной бэкфилл turns.question_norm
-├── db_analysis_indexes.sql     # идемпотентные индексы для аналитической БД db_analysis
 ├── LICENSE.md, CHANGELOG.md, Pipfile, Pipfile.lock, repdix.png
 ├── .env                        # секреты (НЕ КОММИТИТЬ)
 └── .gitignore
@@ -509,17 +507,13 @@ SET GLOBAL log_queries_not_using_indexes = 'ON';
 ### 4.4. 📇 Индексы аналитической БД (`db_analysis`)
 
 Аналитические таблицы `db_analysis` (источник данных для запросов бота) живут отдельно от схемы телеметрии и раннером `db_migrate.py` не управляются. Их
-индексы добавляет идемпотентный скрипт `db_analysis_indexes.sql`: перед каждым `ALTER TABLE ... ADD INDEX` проверяется наличие индекса в
-`information_schema.statistics`, DDL выполняется онлайн (`ALGORITHM=INPLACE, LOCK=NONE`). Запуск — под пользователем БД с правом `ALTER` на `db_analysis`
-(учётка бота `repdix_ro` только читает):
+индексы создаются вручную под пользователем БД с правом `ALTER` на `db_analysis` (учётка бота `repdix_ro` только читает): DDL — онлайн
+(`ALGORITHM=INPLACE, LOCK=NONE`), перед каждым `ALTER TABLE ... ADD INDEX` проверяется наличие индекса в `information_schema.statistics`
+(идемпотентность). Ранее автоматизировавший это скрипт `db_analysis_indexes.sql` из репозитория удалён — индексы применены на проду.
 
-```bash
-mysql -h <host> -P 3306 -u <admin_user> -p db_analysis < db_analysis_indexes.sql
-```
-
-Скрипт закрывает тяжёлые срезы по `center_name` + `appointment_date`/`month_label`/`appointment_year`/`appointment_month`/`year_week` в
+Индексы закрывают тяжёлые срезы по `center_name` + `appointment_date`/`month_label`/`appointment_year`/`appointment_month`/`year_week` в
 `pbi_appointments_nomenclature` (~0,9 млн строк) и фильтры по `reason_date`/`campaign_city` в `pbi_not_recording_reasons_daily` (~283 тыс. строк). После
-применения проверить план: `EXPLAIN` для запроса с `center_name IN (...) AND appointment_date = ...` должен показывать `type=range/ref` и использование
+создания проверить план: `EXPLAIN` для запроса с `center_name IN (...) AND appointment_date = ...` должен показывать `type=range/ref` и использование
 соответствующего индекса вместо `type=ALL`.
 
 ## 🧠 5. Работа с моделями и AI-Агент
@@ -778,6 +772,13 @@ SECURITY_LOG_MAX_BYTES=52428800 # 50 MB (security.log)
 SECURITY_LOG_BACKUP_COUNT=5
 ```
 
+Шаблон и контейнерное окружение синхронизирует `./env_sync.sh`: по умолчанию он только проверяет (код возврата ≠ 0 при ошибках)
+наличие `.env`/`.env.example`/`for_docker/.env`/`for_docker/.env.example`, совпадение наборов ключей, различия значений `.env` и
+`for_docker/.env` (выводит только имена ключей, без значений) и утечки значений секретных/адресных ключей в отслеживаемые файлы и бандл
+`for_docker/`. Режим `--write` перегенерирует `.env.example` (комментарии и порядок сохраняются, безопасные числовые/перечислимые значения
+остаются, секреты и адреса обнуляются), копирует шаблон в `for_docker/.env.example` и создаёт `for_docker/.env` копированием корневого
+`.env`, только если файла ещё нет (прод-специфичные значения существующего `for_docker/.env` не перезаписываются).
+
 ### 8.3. Промпты и не-секретные настройки (`app/core/settings.py`)
 
 Промпты LLM и не-секретные настройки проекта (пороги, лимиты, словари подсказок) хранятся в Python-модуле `app/core/settings.py` — это код, а не
@@ -810,7 +811,7 @@ SECURITY_LOG_BACKUP_COUNT=5
 ```yaml
 models:
   tool_calling_model:
-    model_name: deepseek-v4.1-flash
+    model_name: ${LLM_TOOL_MODEL}
     base_url: ${LLM_TOOL_URL}
     api_key: ${LLM_TOOL_TOKEN}
     supports_tools: true
@@ -819,7 +820,7 @@ models:
                              # Если модель упрётся в него, engine.py
                              # автоматически допишет ответ вторым
                              # запросом (см. п. 3.2).
-    context_length: 32768
+    context_length: 200000
 ```
 
 ### 8.5. `config/databases.yaml` (пример)
@@ -977,11 +978,6 @@ exclude_tables: []              # "schema.table" (нижний регистр) �
 - **`sql_executor` — опасная роль.** Даёт право на `/sql` в обход `check_complexity` (авто-LIMIT применяется, как в LLM-ветке — `engine._apply_sql_limit`).
   Выдавать только надёжным пользователям. Подробности — в
   `config/roles.yaml` (комментарий перед ролью) и разделе 6. **TODO:** нет (осознанное решение — оставить `/sql` без `check_complexity` для ручного доступа).
-- **`env_sync.sh`: проверка утечек проходит по 0 ключей — унаследованные `SAFE_KEYS`/`PRIVATE_KEYS`.** Списки ключей в скрипте унаследованы от другого
-  проекта (itzamna): ни одного из них в repdix нет, поэтому проверка «значения секретов не попали в отслеживаемые файлы» формально зелёная, но фактически
-  сканирует 0 ключей (сам механизм рабочий — списки просто пусты для этого проекта). Известное ограничение, не блокер. **TODO:** занести в `PRIVATE_KEYS`
-  реальные секреты repdix (`TELEGRAM_TOKEN`, `DB_MAIN_PASSWORD`, `DB_REPDIX_PASSWORD`, `REDIS_PASSWORD`, `LLM_TOOL_TOKEN` и т.п.), чтобы проверка утечек
-  работала по-настоящему.
 
 ### 9.3. Ответственность админа (не баги кода)
 

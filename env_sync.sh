@@ -5,26 +5,28 @@
 #
 # Назначение:
 #   1. Проверяет наличие конфигурационных файлов и выводит понятный статус.
-#   2. Сверяет НАБОРЫ КЛЮЧЕЙ: .env, .env.example и for_docker/.env.
+#   2. Сверяет НАБОРЫ КЛЮЧЕЙ: .env, .env.example, for_docker/.env и
+#      for_docker/.env.example; сравнивает значения .env и for_docker/.env
+#      (выводит только имена различающихся ключей, без значений).
 #   3. Проверяет, что значения секретных и адресных переменных из .env
-#      не попали в файлы, которые попадают в git (.env.example, документация,
-#      тесты, скрипты), а также в файлы бандла for_docker/.
+#      не попали в файлы, которые попадают в git, а также в файлы бандла
+#      for_docker/ (кроме самих .env).
 #   4. По требованию (--write) создаёт/перегенерирует обезличенный .env.example:
 #      переносит ВСЕ комментарии и порядок ключей из .env (или из существующего
 #      шаблона), обнуляет значения, кроме безопасных ключей из белого списка.
-#   5. По требованию (--write) обеспечивает наличие for_docker/.env и
-#      for_docker/.env.example: создаёт их, если отсутствуют.
+#   5. По требованию (--write) копирует обезличенный .env.example в
+#      for_docker/.env.example и создаёт for_docker/.env копированием
+#      корневого .env, если его ещё нет (существующий prod-файл сохраняется).
 #
 # Режим по умолчанию — только проверка, файлы не меняются.
 #
-# Структура каталогов (dev-проект и бандл деплоя):
-#   PROJECT_DIR — исходный dev-проект (git-репозиторий, .env, .env.example)
-#   DOCKER_DIR  — бандл for_docker/ (прод-специфичный .env; docker_update.sh
-#                 разворачивает его в docker/)
+# Структура каталогов (dev-проект и бандл деплоя внутри проекта):
+#   PROJECT_DIR — корень проекта (git-репозиторий, .env, .env.example)
+#   DOCKER_DIR  — бандл for_docker/ (прод-специфичный .env)
 #
 # .env.example и for_docker/.env.example — обезличенные шаблоны: при --write
 # значения обнуляются (кроме безопасных ключей). Реальные адреса и пароли
-# живут только в .env (в .gitignore).
+# живут только в .env и for_docker/.env (оба в .gitignore).
 # ==============================================================================
 
 set -euo pipefail
@@ -36,66 +38,90 @@ export LC_ALL=C
 # ---------------------------------------------------------------
 # Пути проекта и сборочного контекста
 # ---------------------------------------------------------------
-PROJECT_DIR="${PROJECT_DIR:-/home/pydev/opt/dix/repdix}"
-DOCKER_DIR="${DOCKER_DIR:-/home/pydev/opt/dix/repdix/for_docker}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="${PROJECT_DIR:-$SCRIPT_DIR}"
+DOCKER_DIR="${DOCKER_DIR:-$PROJECT_DIR/for_docker}"
 
 ENV_FILE="$PROJECT_DIR/.env"
 EXAMPLE_FILE="$PROJECT_DIR/.env.example"
 DOCKER_ENV_FILE="$DOCKER_DIR/.env"
 DOCKER_EXAMPLE_FILE="$DOCKER_DIR/.env.example"
 
-# Ключи, значение которых безопасно публиковать в .env.example: перечислимые
-# значения и числа, не содержащие адресов, имён доменов, DN, SID и секретов.
+# Ключи repdix, значение которых безопасно публиковать в .env.example:
+# перечислимые значения и числа, не содержащие адресов и секретов.
 SAFE_KEYS=(
-    "ENVIRONMENT"
-    "LOG_LEVEL"
-    "COOKIE_SECURE"
-    "COOKIE_SAMESITE"
-    "SESSION_LIFETIME_SECONDS"
-    "SESSION_RECHECK_SECONDS"
-    "RECHECK_CACHE_SECONDS"
-    "LOGIN_MAX_ATTEMPTS"
-    "LOGIN_WINDOW_SECONDS"
-    "LDAP_CONNECT_TIMEOUT"
-    "LDAP_SEARCH_TIMEOUT"
-    "LDAP_VALIDATE_CERT"
+    "ADAPTER"
+    "DEFAULT_DB"
+    "DEFAULT_MODEL"
+    "DB_REPDIX_PORT"
+    "REDIS_PORT"
+    "DEFAULT_CONTEXT_LENGTH"
+    "SESSION_TTL_SEC"
+    "SQL_QUERY_TIMEOUT"
+    "LOCK_WAIT_TIMEOUT"
+    "SQL_FETCH_LIMIT"
+    "TECHNICAL_PREFIXES"
+    "SCHEMA_CACHE_TTL_SEC"
+    "SQL_MAX_JOINS"
+    "SQL_MAX_SUBQUERY_DEPTH"
+    "SQL_MAX_UNIONS"
+    "AGENT_MAX_STEPS"
+    "MAX_HISTORY"
+    "MAX_ROWS_IN_RESPONSE"
+    "MAX_MESSAGE_LENGTH"
+    "MAX_IMAGE_BYTES"
+    "STATUS_MIN_INTERVAL_SEC"
+    "LOG_MAX_BYTES"
+    "LOG_BACKUP_COUNT"
+    "SECURITY_LOG_MAX_BYTES"
+    "SECURITY_LOG_BACKUP_COUNT"
 )
 
-# Ключи, чьи значения обязаны остаться только в .env: секреты, адреса, DN, SID,
-# домены. Их значения не должны встречаться ни в одном отслеживаемом файле.
+# Ключи repdix, чьи значения обязаны остаться только в .env: секреты,
+# токены и адреса. Их значения не должны встречаться ни в одном
+# отслеживаемом файле или в файлах бандла for_docker/.
 PRIVATE_KEYS=(
-    "SECRET_KEY"
-    "BASE_URL"
-    "COOKIE_DOMAIN"
-    "ALLOWED_REDIRECT_SUFFIXES"
-    "LDAP_URL"
-    "LDAP_URL_FALLBACK"
-    "LDAP_SERVER_NAMES"
-    "LDAP_BASE_DN"
-    "LDAP_BIND_DN"
-    "LDAP_BIND_PASSWORD"
-    "LDAP_AD_DOMAIN"
-    "LDAP_USER_BIND_FORMAT"
-    "ACCESS_GATE_GROUP_SIDS"
-    "ACCESS_GATE_GROUP_DN"
+    "TELEGRAM_TOKEN"
+    "DB_MAIN_HOST"
+    "DB_MAIN_PASSWORD"
+    "DB_REPDIX_HOST"
+    "DB_REPDIX_PASSWORD"
+    "LLM_TOOL_URL"
+    "LLM_TOOL_TOKEN"
+    "REDIS_HOST"
+    "REDIS_PASSWORD"
 )
 
-# Каталоги и файлы проекта, проверяемые на утечку значений из .env. Пути
-# относительные — от корня PROJECT_DIR. В git-репозитории проверяются только
-# отслеживаемые файлы (git grep): .env в .gitignore, поэтому не является
-# утечкой, но и не сканируется как «git-файлы». Контекст сборки (DOCKER_DIR)
-# лежит вне репозитория и сканируется отдельно обычным grep.
+# Ключи, чьи различия между dev- и prod-окружением важны (выводятся как
+# WARNING, без самих значений).
+SECRET_VALUE_KEYS=(
+    "TELEGRAM_TOKEN"
+    "DB_MAIN_PASSWORD"
+    "DB_REPDIX_PASSWORD"
+    "LLM_TOOL_TOKEN"
+    "REDIS_PASSWORD"
+)
+
+# Каталоги и файлы проекта, проверяемые на утечку значений из .env при
+# отсутствии git. Пути относительные — от корня PROJECT_DIR. В git-репозитории
+# проверяются все отслеживаемые файлы (git grep): .env в .gitignore, поэтому
+# не является утечкой. Бандл for_docker/ дополнительно сканируется обычным
+# grep с исключением .env и *.env (в for_docker/.env секреты легитимны).
 SCAN_PATHS=(
     ".env.example"
     "README.md"
-    "TZ.md"
     "CHANGELOG.md"
     "AGENTS.md"
     "app"
-    "static"
-    "templates"
+    "config"
     "tests"
-    "scripts"
+    "migrations"
+    "for_docker"
+    "env_sync.sh"
+    "prj_start.sh"
+    "db_migrate.py"
+    "backfill_question_norm.py"
+    "ensure_file_headers.sh"
 )
 
 RED='\033[0;31m'
@@ -127,10 +153,10 @@ show_usage() {
     echo
     echo -e "${BLUE}Использование:${NC}"
     echo "  ./env_sync.sh          # проверка: покажет, чего не хватает"
-    echo "  ./env_sync.sh --write  # создаст все недостающие файлы:"
-    echo "                         #   - .env.example (если нет)"
-    echo "                         #   - for_docker/.env.example (если нет)"
-    echo "                         #   - for_docker/.env (если нет)"
+    echo "  ./env_sync.sh --write  # обновит шаблоны и скопирует их в for_docker/:"
+    echo "                         #   - .env.example (обезличенный шаблон)"
+    echo "                         #   - for_docker/.env.example (копия шаблона)"
+    echo "                         #   - for_docker/.env (копия .env, если файла ещё нет)"
 }
 
 # Ошибка + инструкция + выход.
@@ -155,12 +181,14 @@ env_sync.sh — сверка конфигурационных файлов и о
   env_sync.sh --write    проверка + создание/перегенерация .env.example
                          (переносит ВСЕ комментарии и порядок ключей из .env;
                          значения обнуляются, кроме безопасных ключей).
-                         Также создаёт for_docker/.env и for_docker/.env.example, если их нет.
+                         Копирует шаблон в for_docker/.env.example и создаёт
+                         for_docker/.env из .env, если его ещё нет
+                         (существующий for_docker/.env не перезаписывается).
   env_sync.sh --check    явная проверка (то же, что режим по умолчанию)
 
 Переменные окружения:
-  PROJECT_DIR  исходный dev-проект (по умолчанию: /home/pydev/opt/dix/repdix)
-  DOCKER_DIR   бандл for_docker/ (по умолчанию: /home/pydev/opt/dix/repdix/for_docker)
+  PROJECT_DIR  корень проекта (по умолчанию: каталог скрипта)
+  DOCKER_DIR   бандл for_docker/ (по умолчанию: $PROJECT_DIR/for_docker)
 USAGE
             exit 0
             ;;
@@ -266,6 +294,57 @@ value_is_public_safe() {
     return 0
 }
 
+# Значение не является секретом и может встречаться в документации/шаблонах
+# (локальные адреса и общеизвестные заглушки) — такие значения не проверяем
+# на утечку, чтобы избежать ложных срабатываний.
+value_is_benign_for_leak_check() {
+    local value="$1"
+    case "$value" in
+        localhost | 127.0.0.1 | ::1 | redis | no-key | true | false)
+            return 0
+            ;;
+        http://localhost* | http://127.0.0.1* | https://localhost* | https://127.0.0.1*)
+            return 0
+            ;;
+        # Публичный эндпоинт из README §8.2 — не секрет и упоминается в документации.
+        https://opencode.ai/*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Сверка наборов ключей двух файлов. Результат — в глобальных массивах
+# MISSING_KEYS (есть в ref_file, нет в target_file) и EXTRA_KEYS.
+collect_key_diff() {
+    local ref_file="$1"
+    local target_file="$2"
+    local -a ref_keys=()
+    local -a target_keys=()
+    local key candidate found
+
+    mapfile -t ref_keys < <(file_keys "$ref_file")
+    mapfile -t target_keys < <(file_keys "$target_file")
+    MISSING_KEYS=()
+    EXTRA_KEYS=()
+
+    for key in "${ref_keys[@]}"; do
+        found=0
+        for candidate in "${target_keys[@]}"; do
+            [ "$candidate" = "$key" ] && found=1 && break
+        done
+        [ "$found" -eq 0 ] && MISSING_KEYS+=("$key")
+    done
+    for key in "${target_keys[@]}"; do
+        found=0
+        for candidate in "${ref_keys[@]}"; do
+            [ "$candidate" = "$key" ] && found=1 && break
+        done
+        [ "$found" -eq 0 ] && EXTRA_KEYS+=("$key")
+    done
+    return 0
+}
+
 # Генерация обезличенного шаблона из .env С СОХРАНЕНИЕМ комментариев и порядка.
 # Проходит по source_env строка за строкой:
 #   - комментарии и пустые строки переносятся «как есть»;
@@ -314,14 +393,18 @@ else
     EXAMPLE_EXISTS=0
 fi
 
+DOCKER_ENV_EXISTS=0
 if [ -f "$DOCKER_ENV_FILE" ]; then
     ok "$DOCKER_ENV_FILE — найден"
+    DOCKER_ENV_EXISTS=1
 else
     warn "$DOCKER_ENV_FILE — отсутствует (создайте: $0 --write)"
 fi
 
+DOCKER_EXAMPLE_EXISTS=0
 if [ -f "$DOCKER_EXAMPLE_FILE" ]; then
     ok "$DOCKER_EXAMPLE_FILE — найден"
+    DOCKER_EXAMPLE_EXISTS=1
 else
     warn "$DOCKER_EXAMPLE_FILE — отсутствует (создайте: $0 --write)"
 fi
@@ -342,86 +425,87 @@ if [ "${#ENV_KEYS[@]}" -eq 0 ]; then
     fail "в $ENV_FILE не найдено ни одного ключа"
 fi
 
-missing_in_example=()
-extra_in_example=()
-if [ "$EXAMPLE_EXISTS" -eq 1 ]; then
-    for key in "${ENV_KEYS[@]}"; do
-        found=0
-        for candidate in "${EXAMPLE_KEYS[@]}"; do
-            [ "$candidate" = "$key" ] && found=1 && break
-        done
-        [ "$found" -eq 0 ] && missing_in_example+=("$key")
-    done
-    for key in "${EXAMPLE_KEYS[@]}"; do
-        found=0
-        for candidate in "${ENV_KEYS[@]}"; do
-            [ "$candidate" = "$key" ] && found=1 && break
-        done
-        [ "$found" -eq 0 ] && extra_in_example+=("$key")
-    done
-fi
-
+# 1a. .env ↔ .env.example
 if [ "$EXAMPLE_EXISTS" -eq 0 ]; then
-    fail "шаблон $EXAMPLE_FILE отсутствует — создайте его командой: $0 --write"
-elif [ "${#missing_in_example[@]}" -gt 0 ]; then
-    fail "в $EXAMPLE_FILE нет ключей (шаблон неполон): ${missing_in_example[*]}"
+    if [ "$MODE" = "write" ]; then
+        note "$EXAMPLE_FILE отсутствует — будет создан в шаге 3"
+    else
+        fail "шаблон $EXAMPLE_FILE отсутствует — создайте его командой: $0 --write"
+    fi
 else
-    ok "$EXAMPLE_FILE покрывает все ${#ENV_KEYS[@]} ключей $ENV_FILE"
-fi
-if [ "$EXAMPLE_EXISTS" -eq 1 ] && [ "${#extra_in_example[@]}" -gt 0 ]; then
-    warn "в $EXAMPLE_FILE есть ключи, отсутствующие в $ENV_FILE: ${extra_in_example[*]}"
+    collect_key_diff "$ENV_FILE" "$EXAMPLE_FILE"
+    if [ "${#MISSING_KEYS[@]}" -gt 0 ]; then
+        if [ "$MODE" = "write" ]; then
+            warn "в $EXAMPLE_FILE нет ключей (шаблон неполон, будет исправлен в шаге 3): ${MISSING_KEYS[*]}"
+        else
+            fail "в $EXAMPLE_FILE нет ключей (шаблон неполон): ${MISSING_KEYS[*]}"
+        fi
+    else
+        ok "$EXAMPLE_FILE покрывает все ${#ENV_KEYS[@]} ключей $ENV_FILE"
+    fi
+    if [ "${#EXTRA_KEYS[@]}" -gt 0 ]; then
+        warn "в $EXAMPLE_FILE есть ключи, отсутствующие в $ENV_FILE: ${EXTRA_KEYS[*]}"
+    fi
 fi
 
-if [ -f "$DOCKER_ENV_FILE" ]; then
-    mapfile -t DOCKER_KEYS < <(file_keys "$DOCKER_ENV_FILE")
-    docker_missing=()
-    docker_extra=()
-    for key in "${ENV_KEYS[@]}"; do
-        found=0
-        for candidate in "${DOCKER_KEYS[@]}"; do
-            [ "$candidate" = "$key" ] && found=1 && break
-        done
-        [ "$found" -eq 0 ] && docker_missing+=("$key")
-    done
-    for key in "${DOCKER_KEYS[@]}"; do
-        found=0
-        for candidate in "${ENV_KEYS[@]}"; do
-            [ "$candidate" = "$key" ] && found=1 && break
-        done
-        [ "$found" -eq 0 ] && docker_extra+=("$key")
-    done
-    if [ "${#docker_missing[@]}" -gt 0 ]; then
-        warn "в $DOCKER_ENV_FILE нет ключей из $ENV_FILE: ${docker_missing[*]}"
+# 1b. .env ↔ for_docker/.env
+if [ "$DOCKER_ENV_EXISTS" -eq 1 ]; then
+    collect_key_diff "$ENV_FILE" "$DOCKER_ENV_FILE"
+    if [ "${#MISSING_KEYS[@]}" -gt 0 ]; then
+        warn "в $DOCKER_ENV_FILE нет ключей из $ENV_FILE: ${MISSING_KEYS[*]}"
     else
         ok "$DOCKER_ENV_FILE покрывает все ${#ENV_KEYS[@]} ключей $ENV_FILE"
     fi
-    if [ "${#docker_extra[@]}" -gt 0 ]; then
-        warn "в $DOCKER_ENV_FILE есть посторонние ключи: ${docker_extra[*]}"
+    if [ "${#EXTRA_KEYS[@]}" -gt 0 ]; then
+        warn "в $DOCKER_ENV_FILE есть посторонние ключи: ${EXTRA_KEYS[*]}"
     fi
     # Одинаковые ключи с разными значениями — источник «тихих» различий dev/prod.
     for key in "${ENV_KEYS[@]}"; do
-        root_value="$(file_value "$ENV_FILE" "$key" || true)"
         docker_value="$(file_value "$DOCKER_ENV_FILE" "$key" || true)"
+        root_value="$(file_value "$ENV_FILE" "$key" || true)"
         [ "$root_value" = "$docker_value" ] && continue
-        # Значения различаются: это нормально для dev/prod, но секрет и адрес
-        # не должны различаться «случайно» — показываем факт, не само значение.
-        case "$key" in
-            SECRET_KEY | LDAP_BIND_PASSWORD)
-                warn "$key: значения $ENV_FILE и $DOCKER_ENV_FILE различаются"
-                ;;
-            *)
-                note "различие значения: $key (в $ENV_FILE и $DOCKER_ENV_FILE)"
-                ;;
-        esac
+        # Значения различаются: это нормально для dev/prod. Показываем только
+        # имя ключа, не само значение.
+        if in_list "$key" "${SECRET_VALUE_KEYS[@]}"; then
+            warn "$key: значения $ENV_FILE и $DOCKER_ENV_FILE различаются"
+        else
+            note "различие значения: $key (в $ENV_FILE и $DOCKER_ENV_FILE)"
+        fi
     done
 else
     note "$DOCKER_ENV_FILE отсутствует — сверка контейнерного окружения пропущена"
 fi
 
+# 1c. .env ↔ for_docker/.env.example и совпадение шаблонов
+if [ "$DOCKER_EXAMPLE_EXISTS" -eq 1 ]; then
+    collect_key_diff "$ENV_FILE" "$DOCKER_EXAMPLE_FILE"
+    if [ "${#MISSING_KEYS[@]}" -gt 0 ]; then
+        if [ "$MODE" = "write" ]; then
+            warn "в $DOCKER_EXAMPLE_FILE нет ключей (шаблон неполон, будет синхронизирован в шаге 4): ${MISSING_KEYS[*]}"
+        else
+            fail "в $DOCKER_EXAMPLE_FILE нет ключей (шаблон неполон): ${MISSING_KEYS[*]}"
+        fi
+    else
+        ok "$DOCKER_EXAMPLE_FILE покрывает все ${#ENV_KEYS[@]} ключей $ENV_FILE"
+    fi
+    if [ "${#EXTRA_KEYS[@]}" -gt 0 ]; then
+        warn "в $DOCKER_EXAMPLE_FILE есть ключи, отсутствующие в $ENV_FILE: ${EXTRA_KEYS[*]}"
+    fi
+    if [ "$EXAMPLE_EXISTS" -eq 1 ]; then
+        if cmp -s "$EXAMPLE_FILE" "$DOCKER_EXAMPLE_FILE"; then
+            ok "$DOCKER_EXAMPLE_FILE совпадает с $EXAMPLE_FILE"
+        else
+            warn "$DOCKER_EXAMPLE_FILE отличается от $EXAMPLE_FILE — синхронизируйте: $0 --write"
+        fi
+    fi
+else
+    note "$DOCKER_EXAMPLE_FILE отсутствует — сверка шаблона бандла пропущена"
+fi
+
 # ==============================================================================
-# 2. ПРОВЕРКА НА УТЕЧКУ ЗНАЧЕНИЙ В ФАЙЛЫ РЕПОЗИТОРИЯ И КОНТЕКСТА СБОРКИ
+# 2. ПРОВЕРКА НА УТЕЧКУ ЗНАЧЕНИЙ В ФАЙЛЫ РЕПОЗИТОРИЯ И БАНДЛА for_docker/
 # ==============================================================================
-note "2. Проверка: значения из $ENV_FILE не попали в файлы репозитория и контекста сборки"
+note "2. Проверка: значения из $ENV_FILE не попали в файлы репозитория и бандла for_docker/"
 
 USE_GIT_GREP=0
 if command -v git >/dev/null 2>&1 && git -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -433,24 +517,26 @@ for path in "${SCAN_PATHS[@]}"; do
     [ -e "$PROJECT_DIR/$path" ] && scan_targets+=("$path")
 done
 
-# Поиск значения в файлах, попадающих в git, и в контексте сборки.
+# Поиск значения в файлах, попадающих в git, и в бандле for_docker/.
 # git grep видит только отслеживаемые файлы репозитория, поэтому .env
-# (в .gitignore) не даёт ложных срабатываний. Контекст сборки лежит вне
-# репозитория: сканируется обычным grep с исключением .env и *.env
+# (в .gitignore) не даёт ложных срабатываний. Бандл for_docker/ дополнительно
+# сканируется обычным grep с исключением .env и *.env
 # (в for_docker/.env секреты легитимны).
 find_value_in_tracked() {
     local value="$1" path abs
     if [ "$USE_GIT_GREP" -eq 1 ]; then
-        for path in "${scan_targets[@]}"; do
-            if git -C "$PROJECT_DIR" grep -l -F -e "$value" -- "$path" 2>/dev/null | grep -q .; then
-                printf '%s\n' "$path"
-            fi
-        done
+        git -C "$PROJECT_DIR" grep -l -F -e "$value" -- . 2>/dev/null || true
     else
         for path in "${scan_targets[@]}"; do
             abs="$PROJECT_DIR/$path"
-            if grep -rFq -e "$value" --exclude=".env" --exclude="*.env" -- "$abs" 2>/dev/null; then
-                printf '%s\n' "$path"
+            if [ -d "$abs" ]; then
+                if grep -rFq -e "$value" --exclude=".env" --exclude="*.env" -- "$abs" 2>/dev/null; then
+                    printf '%s\n' "$path"
+                fi
+            elif [ -f "$abs" ]; then
+                if grep -Fq -e "$value" -- "$abs" 2>/dev/null; then
+                    printf '%s\n' "$path"
+                fi
             fi
         done
     fi
@@ -468,8 +554,9 @@ for key in "${PRIVATE_KEYS[@]}"; do
     value="$(file_value "$ENV_FILE" "$key" || true)"
     [ -z "$value" ] && continue
     [ "${#value}" -lt 4 ] && continue
+    value_is_benign_for_leak_check "$value" && continue
     checked=$((checked + 1))
-    hits="$(find_value_in_tracked "$value")"
+    hits="$(find_value_in_tracked "$value" | sort -u)"
     if [ -n "$hits" ]; then
         fail "$key: значение найдено в файлах: $(printf '%s' "$hits" | tr '\n' ' ')"
         leaks=$((leaks + 1))
@@ -477,7 +564,11 @@ for key in "${PRIVATE_KEYS[@]}"; do
 done
 
 if [ "$leaks" -eq 0 ]; then
-    ok "значения $checked секретных/адресных ключей не найдены в файлах репозитория и контекста сборки"
+    if [ "$checked" -eq 0 ]; then
+        warn "не найдено ни одного непустого значения в PRIVATE_KEYS — проверка утечек не выполнила сканирование"
+    else
+        ok "значения $checked секретных/адресных ключей не найдены в файлах репозитория и бандла for_docker/"
+    fi
 fi
 
 # ==============================================================================
@@ -518,14 +609,22 @@ if [ "$MODE" = "write" ]; then
             printf '%s=%s\n' "$key" "$keep" >>"$tmp_file"
         done <"$EXAMPLE_FILE"
 
-        # Ключи из .env, которых нет в шаблоне, дописываются с пустым значением:
-        # шаблон обязан покрывать всю конфигурацию.
+        # Ключи из .env, которых нет в шаблоне, дописываются в конец:
+        # шаблон обязан покрывать всю конфигурацию; безопасные значения
+        # сохраняются по тем же правилам, что и для существующих ключей.
         for key in "${ENV_KEYS[@]}"; do
             found=0
             for candidate in "${EXAMPLE_KEYS[@]}"; do
                 [ "$candidate" = "$key" ] && found=1 && break
             done
-            [ "$found" -eq 0 ] && printf '%s=\n' "$key" >>"$tmp_file"
+            if [ "$found" -eq 0 ]; then
+                value="$(file_value "$ENV_FILE" "$key" || true)"
+                keep=""
+                if in_list "$key" "${SAFE_KEYS[@]}" && value_is_public_safe "$value"; then
+                    keep="$value"
+                fi
+                printf '%s=%s\n' "$key" "$keep" >>"$tmp_file"
+            fi
         done
     else
         # Шаблона нет — создаём с нуля из .env, ПЕРЕНОСЯ ВСЕ комментарии и
@@ -533,6 +632,11 @@ if [ "$MODE" = "write" ]; then
         generate_anonymized_from_env "$ENV_FILE" >>"$tmp_file"
     fi
 
+    if [ "$EXAMPLE_EXISTS" -eq 1 ]; then
+        chmod --reference="$EXAMPLE_FILE" "$tmp_file"
+    else
+        chmod 644 "$tmp_file"
+    fi
     mv "$tmp_file" "$EXAMPLE_FILE"
     trap - EXIT
     if [ "$EXAMPLE_EXISTS" -eq 1 ]; then
@@ -541,20 +645,13 @@ if [ "$MODE" = "write" ]; then
         ok "$EXAMPLE_FILE создан из $ENV_FILE: комментарии перенесены, значения обнулены кроме безопасных ключей"
     fi
 
-    # После записи проверка повторяется: шаблон обязан оставаться обезличенным.
-    mapfile -t EXAMPLE_KEYS < <(file_keys "$EXAMPLE_FILE")
-    for key in "${PRIVATE_KEYS[@]}"; do
-        value="$(file_value "$EXAMPLE_FILE" "$key" || true)"
-        [ -z "$value" ] && continue
-        fail "$key: в $EXAMPLE_FILE осталось значение — обезличивание не выполнено"
-    done
 fi
 
 # ==============================================================================
-# 4. ОБЕСПЕЧЕНИЕ КОНФИГУРАЦИИ В БАНДЛЕ for_docker/ (--write)
+# 4. СИНХРОНИЗАЦИЯ КОНФИГУРАЦИИ В БАНДЛЕ for_docker/ (--write)
 # ==============================================================================
 if [ "$MODE" = "write" ]; then
-    note "4. Обеспечение конфигурации в $DOCKER_DIR/"
+    note "4. Синхронизация конфигурации в $DOCKER_DIR/"
 
     if [ ! -d "$DOCKER_DIR" ]; then
         die "каталог $DOCKER_DIR не найден (создайте его или укажите другой путь через DOCKER_DIR)"
@@ -565,53 +662,59 @@ if [ "$MODE" = "write" ]; then
     fi
 
     # ---------------------------------------------------------------
-    # 4a. for_docker/.env.example — обезличенный шаблон С комментариями
+    # 4a. for_docker/.env.example — копия обезличенного шаблона
     # ---------------------------------------------------------------
+    note "копируем $EXAMPLE_FILE → $DOCKER_EXAMPLE_FILE..."
+    tmp_docker_example="$(mktemp "${TMPDIR:-/tmp}/env_sync_docker_example.XXXXXX")"
+    trap 'rm -f "$tmp_docker_example"' EXIT
+
+    cp "$EXAMPLE_FILE" "$tmp_docker_example"
     if [ -f "$DOCKER_EXAMPLE_FILE" ]; then
-        ok "$DOCKER_EXAMPLE_FILE уже существует — пропускаем"
+        chmod --reference="$DOCKER_EXAMPLE_FILE" "$tmp_docker_example"
     else
-        note "создаём $DOCKER_EXAMPLE_FILE..."
-        tmp_docker_example="$(mktemp "${TMPDIR:-/tmp}/env_sync_docker_example.XXXXXX")"
-        trap 'rm -f "$tmp_docker_example"' EXIT
-
-        # Переносим ВСЕ комментарии и порядок ключей из .env, значения
-        # обнуляются кроме безопасных ключей.
-        generate_anonymized_from_env "$ENV_FILE" >>"$tmp_docker_example"
-
-        mv "$tmp_docker_example" "$DOCKER_EXAMPLE_FILE"
-        trap - EXIT
-        ok "$DOCKER_EXAMPLE_FILE создан: комментарии перенесены, значения обнулены кроме безопасных ключей"
+        chmod 644 "$tmp_docker_example"
     fi
+    mv "$tmp_docker_example" "$DOCKER_EXAMPLE_FILE"
+    trap - EXIT
+    ok "$DOCKER_EXAMPLE_FILE синхронизирован с $EXAMPLE_FILE (обезличенный шаблон)"
 
     # ---------------------------------------------------------------
     # 4b. for_docker/.env — реальное окружение контейнера
     # ---------------------------------------------------------------
     if [ -f "$DOCKER_ENV_FILE" ]; then
-        ok "$DOCKER_ENV_FILE уже существует — пропускаем"
+        ok "$DOCKER_ENV_FILE уже существует — сохраняем (прод-специфичные значения не перезаписываются)"
     else
         note "создаём $DOCKER_ENV_FILE..."
+        tmp_docker_env="$(mktemp "${TMPDIR:-/tmp}/env_sync_docker_env.XXXXXX")"
+        trap 'rm -f "$tmp_docker_env"' EXIT
 
         if [ -r "$ENV_FILE" ]; then
             # Копируем реальные значения из проекта — контейнер сразу готов к запуску.
-            cp "$ENV_FILE" "$DOCKER_ENV_FILE"
+            cp -p "$ENV_FILE" "$tmp_docker_env"
+            mv "$tmp_docker_env" "$DOCKER_ENV_FILE"
+            trap - EXIT
             ok "$DOCKER_ENV_FILE создан копированием $ENV_FILE (реальные значения)"
         else
-            # Проектный .env недоступен для чтения — создаём из шаблона (значения
-            # пустые, комментарии сохранены), пользователь заполнит реальные значения.
-            warn "$ENV_FILE недоступен для чтения — создаём $DOCKER_ENV_FILE из шаблона (значения пустые)"
-            generate_anonymized_from_env "$ENV_FILE" >"$DOCKER_ENV_FILE" 2>/dev/null || {
-                # Если .env вообще не читается — создаём из ключей с пустыми значениями.
-                tmp_docker_env="$(mktemp "${TMPDIR:-/tmp}/env_sync_docker_env.XXXXXX")"
-                trap 'rm -f "$tmp_docker_env"' EXIT
-                for key in "${ENV_KEYS[@]}"; do
-                    printf '%s=\n' "$key" >>"$tmp_docker_env"
-                done
-                mv "$tmp_docker_env" "$DOCKER_ENV_FILE"
-                trap - EXIT
-            }
+            # Проектный .env недоступен для чтения — создаём из ключей с пустыми
+            # значениями, пользователь заполнит реальные значения.
+            warn "$ENV_FILE недоступен для чтения — создаём $DOCKER_ENV_FILE с пустыми значениями"
+            for key in "${ENV_KEYS[@]}"; do
+                printf '%s=\n' "$key" >>"$tmp_docker_env"
+            done
+            mv "$tmp_docker_env" "$DOCKER_ENV_FILE"
+            trap - EXIT
             warn "заполните реальные значения в $DOCKER_ENV_FILE перед запуском контейнера"
         fi
     fi
+
+    # После записи проверяем оба шаблона: они обязаны оставаться обезличенными.
+    for check_file in "$EXAMPLE_FILE" "$DOCKER_EXAMPLE_FILE"; do
+        for key in "${PRIVATE_KEYS[@]}"; do
+            value="$(file_value "$check_file" "$key" || true)"
+            [ -z "$value" ] && continue
+            fail "$key: в $check_file осталось значение — обезличивание не выполнено"
+        done
+    done
 fi
 
 # ==============================================================================

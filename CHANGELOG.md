@@ -2,6 +2,20 @@
 
 ## 2026-12-26
 
+### Исправлено
+- `env_sync.sh`: списки `SAFE_KEYS`/`PRIVATE_KEYS` заменены на ключи repdix (`TELEGRAM_TOKEN`, `DB_MAIN_HOST`,
+  `DB_MAIN_PASSWORD`, `DB_REPDIX_HOST`, `DB_REPDIX_PASSWORD`, `LLM_TOOL_URL`, `LLM_TOOL_TOKEN`, `REDIS_HOST`,
+  `REDIS_PASSWORD`,
+  а также числовые/перечислимые настройки), поэтому проверка утечек снова сканирует реальные значения и проходит по
+  отслеживаемым файлам и бандлу `for_docker/`; пути сканирования приведены к структуре проекта, `PROJECT_DIR` по
+  умолчанию определяется от каталога скрипта.
+- `env_sync.sh --write`: обновляет `.env.example` по существующему шаблону (комментарии сохраняются, безопасные
+  значения остаются, недостающие ключи дописываются), синхронизирует `for_docker/.env.example` с корневым шаблоном
+  и создаёт `for_docker/.env` копированием корневого `.env`, только если файла ещё нет (существующий prod-файл
+  сохраняется).
+- `README.md`: удалено известное ограничение §9.2 об унаследованных ключах `env_sync.sh`; добавлено описание
+  проверки и `--write` в быстром старте и §8.2.
+
 ### Изменено
 - Тексты `/help` (`config/help.md`) переписаны для пользователя: приветствие без технических терминов, примеры вопросов —
   естественные бизнес-запросы (продажи, выручка, лучший день недели, записи клиентов, точки роста) вместо инструкций
@@ -20,6 +34,15 @@
   `db_repdix.faq_examples` отработал; код больше не читает ключ Redis (только упоминания в
   docstring'ах). Ссылки в `README.md`, `AGENTS.md` и `app/core/faq_store.py` переведены в
   прошедшее время.
+- `docker_update.sh` — скрипт развёртывания (копировал бандл `for_docker/` + `app/` + `README.md` +
+  `requirements.txt` в папку `docker/`): удалён, деплой выполняется напрямую из бандла `for_docker/`.
+  Ссылки дочищены в `README.md` (быстрый старт, дерево файлов), `AGENTS.md`, `env_sync.sh` (SCAN_PATHS,
+  шапка), `.env.example` / `for_docker/.env.example` (шапки), `for_docker/compose.yaml`,
+  `for_docker/docker_build.sh`, `for_docker/.dockerignore` (комментарии) и `db_migrate.py` (docstring).
+- `db_analysis_indexes.sql` — идемпотентные индексы аналитической БД `db_analysis`: удалён (индексы
+  применены на проду); `README.md` §4.4 описывает ручное создание индексов (онлайн-DDL, проверка
+  `EXPLAIN`).
+- `tests/test_docker_update_runtime_config.py` — осиротевший тест удалённого `docker_update.sh`.
 
 ## 2026-12-25
 

@@ -1,5 +1,5 @@
 # db_migrate.py
-dv_file_version = '261226.01'
+dv_file_version = '261226.02'
 """Мини-раннер версионированных миграций схемы БД телеметрии.
 
 Схема БД телеметрии (``db_repdix`` / ``db_repdix_dev``) эволюционирует
@@ -52,8 +52,8 @@ db_repdix`` (нужны права DDL у пользователя ``DB_REPDIX_U
    ``--dry-run --db db_repdix > release.sql`` — скрипт изменений на
    ревью; ``--diff`` — страховка от дрейфа схем;
 4. релиз: ``pipenv run python db_migrate.py --db db_repdix`` (после
-   ревью), затем обычный деплой (``docker_update.sh`` +
-   ``docker compose up -d --build``).
+   ревью), затем обычный деплой (сборка образа из бандла
+   ``for_docker/`` + ``docker compose up -d --build``).
 
 Автогенерация (``--generate``): сравнивает списки таблиц dev (A) и
 прода (B) из information_schema на одном сервере, а определения — из
